@@ -1,0 +1,61 @@
+# =============================================================================
+# 本仓库只保存源码与文档；以下内容属于「本地环境」或「运行产物」，不入库
+# =============================================================================
+
+# ---- 模型文件（单个动辄 1~8 GB，可在程序「模型管理」里在线下载或外部导入）----
+# 用 models/* + !models/.gitkeep 的写法，既忽略模型又保留空目录
+# （程序下载时不会自动创建 models 目录，所以目录本身需要存在）
+models/*
+!models/.gitkeep
+*.gguf
+*.bin
+*.part
+
+# ---- 程序配置：保存上次的模型/路径/参数选择，可能含远程 API Key ----
+gui_config.json
+
+# ---- 本地启动脚本：内含个人机器的 Python 安装路径 ----
+run_gui.bat
+
+# ---- 外部可执行程序与动态库（自行下载 crispasr / llama.cpp）----
+*.exe
+*.dll
+*.lib
+*.pdb
+
+# ---- 运行产物：字幕、音频、视频 ----
+*.srt
+*.ass
+*.vtt
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.aac
+*.opus
+*.ogg
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.ts
+*.webm
+tts_output*
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store
