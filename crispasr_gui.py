@@ -166,12 +166,16 @@ DEFAULT_CONFIG = {
 DEFAULT_TRANSLATE_PROMPT = (
     "{background_section}【翻译要求】\n"
     "1. {bg_clause}将【待翻译文本】翻译为{target_lang}{source_clause}。\n"
-    "2. 只输出翻译后的译文本身，不要输出解释、前缀、注释、重复原文或任何多余内容。\n"
-    "3. 与上下文保持一致：译名、术语、称谓统一；代词、敬语等依赖上下文的部分要按上下文正确处理，"
-    "不要臆造原文没有的信息。\n"
-    "4. 保留原文的换行结构、标点位置和占位符（如 %s、{{var}}、$1），数量必须与原文完全一致，"
-    "不可遗漏、增译或转义。\n"
-    "5. 译文自然、简洁，长度与原文接近，符合{target_lang}的表达习惯，不要逐字硬译。\n"
+    "2. 只输出【待翻译文本】的译文本身，不要输出解释、前缀、注释、原文或任何多余内容。\n"
+    "3. 若上方提供了【背景信息】，它仅用于理解语境、统一译名/术语/称谓和把握语气，"
+    "不要翻译、复述或输出其中的内容。\n"
+    "4. 与上下文保持一致：同一人名、专有名词、术语沿用上下文已有译法；"
+    "代词、敬语、语气等依赖上下文的部分按上下文正确处理；不要臆造原文没有的信息。\n"
+    "5. 保留原文的换行结构（原文分几行，译文就分几行）；"
+    "占位符（如 %s、{{var}}、$1）和数字必须原样保留、数量与原文一致，不可遗漏、增译或转义；"
+    "标点使用{target_lang}的规范写法，不必与原文逐个对应。\n"
+    "6. 译文自然、口语化、简洁，符合{target_lang}的表达习惯，适合作为影视字幕，"
+    "长度与原文接近，不要逐字硬译，不要合并或拆分原文的句子。\n"
     "\n"
     "【待翻译文本】\n"
     "{text}"
@@ -533,9 +537,19 @@ def download_file(url: str, dest: str, on_progress=None, check_stop=None,
 # ---------------------------------------------------------------------------
 # llama.cpp 翻译（OpenAI 兼容 API，纯标准库实现，无第三方依赖）
 # ---------------------------------------------------------------------------
-def check_server_running(base_url: str) -> bool:
+def _auth_headers(api_key: str) -> dict:
+    """远程 API 鉴权头；api_key 为空或本地占位值时不发送 Authorization"""
+    key = (api_key or "").strip()
+    if not key or key == "not-needed":
+        return {}
+    return {"Authorization": f"Bearer {key}"}
+
+
+def check_server_running(base_url: str, api_key: str = "") -> bool:
     try:
-        with urllib.request.urlopen(f"{base_url}/models", timeout=5.0) as resp:
+        req = urllib.request.Request(f"{base_url}/models",
+                                     headers=_auth_headers(api_key))
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -612,10 +626,13 @@ def stop_llamacpp_server(proc: subprocess.Popen, on_log=None):
             on_log(f"停止 llama.cpp-server 时出错: {e}")
 
 
-def _http_post_json(url: str, payload: dict, timeout: float = 300.0) -> dict:
+def _http_post_json(url: str, payload: dict, timeout: float = 300.0,
+                    headers: dict | None = None) -> dict:
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data,
-                                 headers={"Content-Type": "application/json"})
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -635,12 +652,53 @@ def _safe_format(template: str, **kwargs) -> str:
         return out
 
 
+# 模型偶尔给译文加上的外层杂质：常见前缀 / 代码围栏 / 整段包裹引号
+_TRANSLATE_PREFIX_RE = re.compile(
+    r'^(?:译文|翻译结果|翻译|输出|Translation|Translated(?:\s+text)?)\s*[:：]\s*', re.I)
+_QUOTE_PAIRS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"),
+                ("「", "」"), ("『", "』"))
+
+
+def clean_translation_output(content: str, source_text: str = "") -> str:
+    """清洗模型输出的外层杂质，降低「译文：xxx」、外层引号或 ``` 围栏被写进字幕的概率。
+
+    只剥离整段被同一对引号完整包裹、且原文没有同类引号的情况，不改动正文与换行。
+    """
+    out = (content or "").strip()
+    if not out:
+        return out
+    # 1) 整段被 ``` 代码围栏包裹（``` 或 ```text）
+    if out.startswith("```") and out.endswith("```") \
+            and out.count("```") == 2 and len(out) > 6:
+        out = out[3:-3].strip()
+        first_nl = out.find("\n")
+        if first_nl != -1 and re.fullmatch(r'[A-Za-z0-9_+.-]*', out[:first_nl].strip()):
+            out = out[first_nl + 1:].strip()
+    # 2) 外层包裹引号 / 常见前缀（最多两轮，处理「“译文：xxx”」这类叠加）
+    src = (source_text or "").strip()
+    src_quoted = any(src.startswith(a) and src.endswith(b) for a, b in _QUOTE_PAIRS)
+    for _ in range(2):
+        before = out
+        for lq, rq in _QUOTE_PAIRS:
+            if len(out) > len(lq) + len(rq) and out.startswith(lq) and out.endswith(rq):
+                inner = out[len(lq):-len(rq)]
+                # 内部还有同类引号说明不是整段包裹（如 “你好”和“再见”），不剥
+                if lq not in inner and rq not in inner and not src_quoted:
+                    out = inner.strip()
+                break
+        out = _TRANSLATE_PREFIX_RE.sub("", out, count=1).strip()
+        if out == before:
+            break
+    return out
+
+
 def build_translate_prompt(text: str, background: str, target_lang: str,
                            source_lang: str = "", template: str = "") -> str:
     """组装翻译提示词。
 
     template 为空时使用内置默认模板（DEFAULT_TRANSLATE_PROMPT）；
-    有上下文时自动插入「背景信息」块，无上下文时整块省略。
+    有上下文时自动插入「背景信息」块（调用方按 [上文·译文]/[下文·原文] 分区），
+    无上下文时整块省略。
     """
     tpl = (template or "").strip() or DEFAULT_TRANSLATE_PROMPT
     has_bg = bool((background or "").strip())
@@ -662,8 +720,11 @@ def translate_text(text: str, base_url: str, model: str, api_key: str = "not-nee
                    background_text: str = "", target_lang: str = "简体中文",
                    max_retries: int = 3, prompt_template: str = "",
                    source_lang: str = "", sampling: dict = None,
-                   enable_thinking: bool = False) -> str:
-    """调用 OpenAI 兼容 /v1/chat/completions 翻译单段文本"""
+                   enable_thinking: bool = False, on_log=None) -> str:
+    """调用 OpenAI 兼容 /v1/chat/completions 翻译单段文本
+
+    api_key 非空且非 "not-needed" 时以 Authorization: Bearer 发送；
+    重试耗尽仍失败抛 RuntimeError；模型连续返回空内容时告警并退回原文。"""
     user_message = build_translate_prompt(text, background_text, target_lang,
                                           source_lang, prompt_template)
     params = dict(sampling if sampling is not None else TRANSLATE_SAMPLING_LOCAL)
@@ -674,28 +735,30 @@ def translate_text(text: str, base_url: str, model: str, api_key: str = "not-nee
     }
     payload.update(params)
     if enable_thinking:
-        # Hy-MT3 没有思考模式；仅当换用支持思考的模型时才需要
+        # Hy-MT3 没有思考模式；仅当换用支持思考的模型时才需要（仅本地 llama.cpp）
         payload["chat_template_kwargs"] = {"enable_thinking": True}
 
-    last_err = None
+    headers = _auth_headers(api_key)
+    last_err = None        # None = 最后一次尝试是「模型返回空内容」而非请求异常
     for attempt in range(1, max_retries + 1):
         try:
-            resp = _http_post_json(f"{base_url}/chat/completions", payload, timeout=300.0)
+            resp = _http_post_json(f"{base_url}/chat/completions", payload,
+                                   timeout=300.0, headers=headers)
             choice = resp["choices"][0]
-            content = (choice.get("message") or {}).get("content", "").strip()
-
+            content = (choice.get("message") or {}).get("content") or ""
+            content = clean_translation_output(content, text)
             if content:
                 return content
-            if attempt < max_retries:
-                time.sleep(2 ** attempt)
-                continue
-            return text
+            last_err = None
         except Exception as e:
             last_err = e
-            if attempt < max_retries:
-                time.sleep(2 ** attempt)
-                continue
+        if attempt < max_retries:
+            time.sleep(2 ** attempt)
 
+    if last_err is None:
+        if on_log:
+            on_log(f"⚠ 模型返回空内容，保留原文: {text}")
+        return text
     raise RuntimeError(f"翻译出错（重试 {max_retries} 次后仍失败）: {last_err}")
 
 
@@ -1058,41 +1121,69 @@ def translate_subtitles(subtitles, model: str, base_url: str, api_key: str,
                         context_use_translated: bool = True):
     """批量翻译字幕（上下文感知 + 批次 + 冷却）
 
-    上下文（背景信息）取当前句前后各 context_size 条：
-      - 已翻译的句子用「译文」，让术语/称谓在整片中保持一致；
-      - 尚未翻译的后文用「原文」，避免提前泄露译法。
+    上下文（背景信息）取当前句前后各 context_size 条，分区标注：
+      - 前文（上文）默认用「译文」，让术语/称谓在整片中保持一致（可关）；
+      - 后文（下文）用「原文」，避免提前泄露译法。
+    单条失败不中断整个文件：保留原文、记录失败下标并继续；
+    被 check_stop 中断时标记 stopped，由调用方丢弃半成品。
+
+    返回 dict:
+      subtitles : 翻译后的字幕列表（失败/未及翻译的条目保留原文）
+      failed    : 失败条目下标列表（0 起）
+      stopped   : 是否被停止标志中断
     """
     translated = [s.copy() for s in subtitles]
     total = len(subtitles)
+    failed = []
+    stopped = False
 
     for batch_start in range(0, total, batch_size):
         if check_stop and check_stop():
+            stopped = True
             break
         batch_end = min(batch_start + batch_size, total)
 
         for idx in range(batch_start, batch_end):
             if check_stop and check_stop():
+                stopped = True
                 break
             current = subtitles[idx]['text']
 
             bg_start = max(0, idx - context_size)
             bg_end = min(total, idx + context_size + 1)
-            background_lines = []
+            prev_lines, next_lines = [], []
             for j in range(bg_start, bg_end):
                 if j == idx:
                     continue
-                if j < idx and context_use_translated:
-                    background_lines.append(translated[j]['text'])
+                if j < idx:
+                    prev_lines.append(translated[j]['text'] if context_use_translated
+                                      else subtitles[j]['text'])
                 else:
-                    background_lines.append(subtitles[j]['text'])
-            background_text = "\n".join(background_lines)
+                    next_lines.append(subtitles[j]['text'])
+            # 分区标注：前文（译文或原文）与后文（原文）分块，模型才能分清方向与边界
+            bg_blocks = []
+            if prev_lines:
+                prev_label = "[上文·译文]" if context_use_translated else "[上文·原文]"
+                bg_blocks.append(prev_label + "\n" + "\n".join(prev_lines))
+            if next_lines:
+                bg_blocks.append("[下文·原文]\n" + "\n".join(next_lines))
+            background_text = "\n".join(bg_blocks)
 
-            translated_text = translate_text(current, base_url, model, api_key,
-                                             background_text, target_lang,
-                                             prompt_template=prompt_template,
-                                             source_lang=source_lang,
-                                             sampling=sampling,
-                                             enable_thinking=enable_thinking)
+            try:
+                translated_text = translate_text(current, base_url, model, api_key,
+                                                 background_text, target_lang,
+                                                 prompt_template=prompt_template,
+                                                 source_lang=source_lang,
+                                                 sampling=sampling,
+                                                 enable_thinking=enable_thinking,
+                                                 on_log=on_log)
+            except Exception as e:
+                failed.append(idx)
+                if on_log:
+                    on_log(f"⚠ 翻译失败，保留原文 [{idx+1}/{total}]: {current}（{e}）")
+                if on_progress:
+                    on_progress(idx + 1, total)
+                continue
             translated[idx]['text'] = translated_text
 
             if on_progress:
@@ -1100,10 +1191,17 @@ def translate_subtitles(subtitles, model: str, base_url: str, api_key: str,
             if on_log:
                 on_log(f"翻译: [{idx+1}/{total}] {current} → {translated_text}")
 
-        if batch_end < total and delay > 0:
-            time.sleep(delay)
+        if stopped:
+            break
+        if batch_end < total:
+            # 批次末刚好被停止时直接退出，不再进入冷却等待
+            if check_stop and check_stop():
+                stopped = True
+                break
+            if delay > 0:
+                time.sleep(delay)
 
-    return translated
+    return {"subtitles": translated, "failed": failed, "stopped": stopped}
 
 
 # ---------------------------------------------------------------------------
@@ -1852,7 +1950,7 @@ class CrispASRGui:
     def _preview_prompt(self):
         """用一段示例文本预览最终发送给模型的提示词"""
         sample = "今日はいい天気ですね。"
-        bg = "朝からずっと降っていた。\n今日はいい天気ですね。\n一緒に出かけるか。"
+        bg = "[上文·译文]\n朝からずっと降っていた。\n[下文·原文]\n一緒に出かけるか。"
         preview = build_translate_prompt(sample, bg, self.target_lang.get(),
                                          self._resolve_source_lang(),
                                          self._prompt_template())
@@ -2167,12 +2265,14 @@ class CrispASRGui:
 
     # ---------------- 服务器检测 ----------------
     def _check_server(self):
+        api_key = ""
         if self.translate_mode_var.get() == "local":
             port = self.llamacpp_port.get()
             url = f"http://127.0.0.1:{port}/v1"
         else:
             url = self.remote_api_url.get().rstrip("/")
-        if check_server_running(url):
+            api_key = self.remote_api_key.get().strip()
+        if check_server_running(url, api_key):
             self.server_status.config(text="● 翻译服务器在线", foreground="green")
         else:
             self.server_status.config(text="● 翻译服务器离线", foreground="red")
@@ -2363,9 +2463,13 @@ class CrispASRGui:
                 import traceback
                 self._log(traceback.format_exc())
 
-        self._update_progress(100, f"全部完成 ({total_files} 个文件)")
         elapsed = time.time() - t_start
-        self._log(f"═══ 全部任务完成: {total_files} 个文件，总耗时 {elapsed:.1f}s ({elapsed/60:.1f}min) ═══")
+        if self.stop_flag:
+            self._update_progress(100, f"已停止 ({total_files} 个文件)")
+            self._log(f"═══ 已停止: 总耗时 {elapsed:.1f}s ({elapsed/60:.1f}min) ═══")
+        else:
+            self._update_progress(100, f"全部完成 ({total_files} 个文件)")
+            self._log(f"═══ 全部任务完成: {total_files} 个文件，总耗时 {elapsed:.1f}s ({elapsed/60:.1f}min) ═══")
 
         self._stop_llamacpp()
         self.running = False
@@ -2526,9 +2630,13 @@ class CrispASRGui:
                 import traceback
                 self._log(traceback.format_exc())
 
-        self._update_progress(100, f"全部完成 ({total_files} 个文件)")
         elapsed = time.time() - t_start
-        self._log(f"═══ 全部任务完成: {total_files} 个文件，总耗时 {elapsed:.1f}s ({elapsed/60:.1f}min) ═══")
+        if self.stop_flag:
+            self._update_progress(100, f"已停止 ({total_files} 个文件)")
+            self._log(f"═══ 已停止: 总耗时 {elapsed:.1f}s ({elapsed/60:.1f}min) ═══")
+        else:
+            self._update_progress(100, f"全部完成 ({total_files} 个文件)")
+            self._log(f"═══ 全部任务完成: {total_files} 个文件，总耗时 {elapsed:.1f}s ({elapsed/60:.1f}min) ═══")
 
         self._cleanup_tmp()
         self._stop_llamacpp()
@@ -2616,7 +2724,12 @@ class CrispASRGui:
                       / total_files * 100)
             self._update_progress(pct, f"翻译: {done}/{total}")
 
-        translated = translate_subtitles(
+        enable_thinking = self.translate_enable_thinking.get()
+        if enable_thinking and not is_local:
+            self._log("⚠ 思考模式仅对本地 llama.cpp 生效，远程 API 已忽略该选项")
+            enable_thinking = False
+
+        result = translate_subtitles(
             subtitles, model_name, base_url, api_key,
             target_lang=self.target_lang.get(),
             context_size=self.context_size.get(),
@@ -2629,10 +2742,18 @@ class CrispASRGui:
             source_lang=self._resolve_source_lang(),
             sampling=(TRANSLATE_SAMPLING_LOCAL if is_local
                       else TRANSLATE_SAMPLING_REMOTE),
-            enable_thinking=self.translate_enable_thinking.get(),
+            enable_thinking=enable_thinking,
             context_use_translated=self.context_use_translated.get())
 
-        write_srt(translated, zh_path)
+        if result["stopped"]:
+            self._log(f"⏹ 已停止: 不保存未完成的译文（共 {len(subtitles)} 条，重新运行将从头翻译）")
+            return
+        if result["failed"]:
+            self._log(f"⚠ 有 {len(result['failed'])} 条翻译失败，已保留原文，请检查上方日志")
+        if len(result["failed"]) == len(subtitles):
+            self._log("❌ 全部条目翻译失败，未生成 .zh.srt")
+            return
+        write_srt(result["subtitles"], zh_path)
         self._log(f"翻译字幕已保存: {zh_path}")
 
     def _run_crispasr(self, target: str, srt_path: str, model: str) -> bool:
