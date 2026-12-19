@@ -7,12 +7,14 @@ crispasr 图形界面 (tkinter)
 - 声音克隆参考音频同样自动用 ffmpeg 归一化为标准 WAV（修复 24-bit/48k/立体声导致 bake voice 失败）
 - 「字幕转写」可选：识别完成后自动翻译字幕（生成 .zh.srt）
 - 「字幕翻译」选项卡：批量添加 SRT 字幕，用大模型翻译（本地 llama.cpp-server / 远程 API，OpenAI 兼容）
+- 「实时翻译」选项卡：两段式实时管线（crispasr 麦克风流式 ASR → 固定 Hy-MT3-1.8B 翻译），双栏实时预览原文与译文
 - 字幕转写的任务列表也支持 .srt 字幕文件：按「仅翻译」处理（不识别），直接生成 .zh.srt
 """
 
 import os
 import sys
 import json
+import socket
 import time
 import re
 import subprocess
@@ -86,6 +88,18 @@ CLONE_LANGS = [
     ("粤语", "yue"),
 ]
 
+# 实时翻译目标语言（界面显示名 → 发给 Hy-MT3 的语言全称）
+LIVE_TRANSLATE_TARGETS = [
+    ("中文", "简体中文"),
+    ("英文", "English"),
+    ("日文", "日本語"),
+]
+# 实时翻译固定使用的本地翻译模型（按文件名匹配，不允许改选）
+LIVE_TRANSLATE_MODEL_KEY = "hy-mt3-1.8b"
+LIVE_TRANSLATE_MODEL_LABEL = "Hy-MT3-1.8B"
+# 实时翻译随每句携带的上文句数（原文/译文各 N 句作为背景信息）
+LIVE_TRANSLATE_CONTEXT = 3
+
 # 这些后端自身不输出原生时间戳，必须借助 CTC 对齐器(-am)才能生成字幕时间戳
 ALIGNER_REQUIRED_BACKENDS = {"qwen3", "qwen3-1.7b", "voxtral", "voxtral4b",
                              "granite", "granite-4.1", "mega-asr"}
@@ -133,6 +147,10 @@ DEFAULT_CONFIG = {
     "translate_prompt": "",              # 留空 = 使用内置默认提示词
     "translate_source_lang": "",         # 留空 = 跟随识别语言（auto 时不指定）
     "translate_enable_thinking": False,  # Hy-MT3 无思考模式；换用带思考模型时可开
+    # 实时翻译（两段式管线：流式 ASR → 固定 Hy-MT3-1.8B 翻译）
+    "live_asr_model": "",
+    "live_source_lang": "auto",
+    "live_target_lang": "中文",
     # 声音克隆 (Qwen3-TTS)
     "clone_backend": "qwen3-tts",
     "clone_model": "",
@@ -245,15 +263,20 @@ def is_tts_model(filename: str) -> bool:
         "f5-tts", "indextts", "qwen3-tts", "omnivoice", "dots-tts", "moss-tts"))
 
 
+def is_translate_model(filename: str) -> bool:
+    """翻译大模型（Hy-MT 系列），不参与 ASR 主模型分类"""
+    return "hy-mt" in filename.lower()
+
+
 def scan_models():
-    """返回 (主模型列表, 对齐器列表)，排除 VAD/TTS 模型"""
+    """返回 (主模型列表, 对齐器列表)，排除 VAD/TTS/翻译模型"""
     mains, aligners = [], []
     if not os.path.isdir(MODELS_DIR):
         return mains, aligners
     for fn in sorted(os.listdir(MODELS_DIR)):
         if not fn.lower().endswith(".gguf"):
             continue
-        if is_vad_model(fn) or is_tts_model(fn):
+        if is_vad_model(fn) or is_tts_model(fn) or is_translate_model(fn):
             continue
         if is_aligner_model(fn):
             aligners.append(fn)
@@ -307,6 +330,8 @@ def classify_model_file(filename: str) -> str:
         return "vad"
     if is_tts_model(name):
         return "tts"
+    if is_translate_model(name):
+        return "translate"
     if is_aligner_model(name):
         return "aligner"
     return "asr"
@@ -350,9 +375,51 @@ def collect_model_lists(extra_paths=None):
             if is_clone_talker(p):
                 groups["clone"].append((disp, p))
             # tokenizer / voice 等伴随文件由 crispasr 自动发现，不进下拉框
+        elif cat == "translate":
+            continue                 # 翻译模型不进入 ASR 下拉框
         else:
             groups["asr"].append((disp, p))
     return groups
+
+
+def find_live_translate_model(extra_paths=None) -> str:
+    """查找实时翻译固定使用的 Hy-MT3-1.8B 模型（models 目录优先，其次外部导入）"""
+    def _match(fn):
+        return fn.lower().endswith(".gguf") and LIVE_TRANSLATE_MODEL_KEY in fn.lower()
+
+    if os.path.isdir(MODELS_DIR):
+        for fn in sorted(os.listdir(MODELS_DIR)):
+            if _match(fn):
+                p = os.path.join(MODELS_DIR, fn)
+                if os.path.isfile(p):
+                    return os.path.abspath(p)
+    for p in extra_paths or []:
+        if _match(os.path.basename(p)) and os.path.isfile(p):
+            return os.path.abspath(p)
+    return ""
+
+
+def find_free_port() -> int:
+    """向系统申请一个空闲的本地 TCP 端口（实时翻译的 llama.cpp-server 使用）"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _var_int(var, default: int = 0) -> int:
+    """安全读取 Tk IntVar（输入框为空/非法时回落默认值）"""
+    try:
+        return int(var.get() or 0)
+    except Exception:
+        return default
+
+
+def _var_float(var, default: float = 0.0) -> float:
+    """安全读取 Tk DoubleVar（输入框为空/非法时回落默认值）"""
+    try:
+        return float(var.get() or 0)
+    except Exception:
+        return default
 
 
 # ---------------------------------------------------------------------------
@@ -1208,8 +1275,8 @@ def translate_subtitles(subtitles, model: str, base_url: str, api_key: str,
 # 主界面
 # ---------------------------------------------------------------------------
 class CrispASRGui:
-    # 标签页索引：字幕转写 / 字幕翻译 / 声音克隆
-    TAB_ASR, TAB_TRANS, TAB_CLONE = 0, 1, 2
+    # 标签页索引：字幕转写 / 字幕翻译 / 实时翻译 / 声音克隆
+    TAB_ASR, TAB_TRANS, TAB_LIVE, TAB_CLONE = 0, 1, 2, 3
 
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -1222,6 +1289,7 @@ class CrispASRGui:
 
         self.process: subprocess.Popen | None = None       # crispasr 进程
         self.llamacpp_proc: subprocess.Popen | None = None  # llama-server 进程
+        self.live_llamacpp_proc: subprocess.Popen | None = None  # 实时翻译专用 llama-server
         self.running = False
         self.stop_flag = False
         self.log_queue = queue.Queue()
@@ -1230,6 +1298,13 @@ class CrispASRGui:
         self.tmp_files = []           # 所有临时 wav（预处理产生），统一清理
         self.task_files = []          # 批量任务列表（绝对路径）
         self.trans_files = []         # 「字幕翻译」任务列表（SRT 绝对路径）
+        # 实时翻译预览状态（主线程维护；_rt_session 用于丢弃旧会话的迟到回调）
+        self._rt_session = 0
+        self._rt_next_row = 1
+        self._rt_final_count = 0
+        self._rt_trans_count = 0
+        self._rt_state = "未开始"
+        self._rt_state_color = "gray"
 
         self._build_vars()
         self._build_ui()
@@ -1303,6 +1378,11 @@ class CrispASRGui:
         self.translate_source_lang_var = tk.StringVar(
             value=c.get("translate_source_lang", "") or "跟随识别语言")
 
+        # 实时翻译（两段式管线：流式 ASR → 固定 Hy-MT3-1.8B 翻译）
+        self.live_asr_model_var = tk.StringVar()
+        self.live_lang_var = tk.StringVar(value="自动检测")
+        self.live_target_lang_var = tk.StringVar(value="中文")
+
         # 声音克隆 (Qwen3-TTS)
         self.clone_backend_var = tk.StringVar(value="qwen3-tts")
         self.clone_model_var = tk.StringVar(value=c.get("clone_model", ""))
@@ -1333,6 +1413,11 @@ class CrispASRGui:
         tab_trans = ttk.Frame(self.notebook)
         self.notebook.add(tab_trans, text="字幕翻译")
         self._build_trans_tab(self._scrollable(tab_trans))
+
+        # ---- 实时翻译标签页（两段式：流式 ASR → 固定 Hy-MT3-1.8B 翻译） ----
+        tab_live = ttk.Frame(self.notebook)
+        self.notebook.add(tab_live, text="实时翻译")
+        self._build_live_tab(tab_live)
 
         # ---- 声音克隆标签页 ----
         tab_clone = ttk.Frame(self.notebook)
@@ -1769,6 +1854,85 @@ class CrispASRGui:
         self.server_status = ttk.Label(trans_frame, text="", foreground="gray")
         self.server_status.grid(row=6, column=0, columnspan=3, pady=(0, 4))
 
+    def _build_live_tab(self, parent):
+        pad = {"padx": 10, "pady": 4}
+
+        # ---- 第 1 段：ASR（模型可选） ----
+        frm_s1 = ttk.LabelFrame(parent, text="第 1 段 · 实时语音识别（ASR，模型可选）")
+        frm_s1.pack(fill="x", padx=10, pady=(10, 4))
+        frm_s1.columnconfigure(1, weight=1)
+
+        ttk.Label(frm_s1, text="ASR 模型:").grid(row=0, column=0, sticky="e", **pad)
+        self.live_asr_combo = ttk.Combobox(
+            frm_s1, textvariable=self.live_asr_model_var, state="readonly",
+            values=self.main_models, width=46)
+        self.live_asr_combo.grid(row=0, column=1, sticky="we", **pad)
+        ttk.Button(frm_s1, text="模型管理...", command=self._open_model_manager).grid(
+            row=0, column=2, padx=(4, 0), sticky="w")
+        self.live_asr_combo.bind("<<ComboboxSelected>>", lambda e: self._refresh_live_status())
+
+        ttk.Label(frm_s1, text="识别语言:").grid(row=1, column=0, sticky="e", **pad)
+        self.live_lang_combo = ttk.Combobox(
+            frm_s1, textvariable=self.live_lang_var, state="readonly", width=14,
+            values=[label for label, _ in LANGUAGES])
+        self.live_lang_combo.grid(row=1, column=1, sticky="w", **pad)
+        self.live_asr_status_lbl = ttk.Label(
+            frm_s1, text="", foreground="#555", justify="left", wraplength=680)
+        self.live_asr_status_lbl.grid(row=2, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 2))
+        ttk.Label(
+            frm_s1, foreground="gray", justify="left", wraplength=680,
+            text="说明：实时识别固定开启 VAD 断句（说完一句即输出原文并送入翻译）；"
+                 "设备 / 线程数 / VAD 参数沿用「字幕转写」页设置").grid(
+            row=3, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
+
+        # ---- 第 2 段：翻译（固定 Hy-MT3-1.8B） ----
+        frm_s2 = ttk.LabelFrame(parent, text="第 2 段 · 实时翻译（翻译模型固定为 Hy-MT3-1.8B）")
+        frm_s2.pack(fill="x", padx=10, pady=4)
+        frm_s2.columnconfigure(1, weight=1)
+
+        ttk.Label(frm_s2, text="翻译模型:").grid(row=0, column=0, sticky="e", **pad)
+        self.live_trans_model_lbl = ttk.Label(frm_s2, text="", foreground="#555")
+        self.live_trans_model_lbl.grid(row=0, column=1, columnspan=2, sticky="w", **pad)
+
+        ttk.Label(frm_s2, text="翻译语言:").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Combobox(frm_s2, textvariable=self.live_target_lang_var, state="readonly",
+                     width=12, values=[label for label, _ in LIVE_TRANSLATE_TARGETS]).grid(
+            row=1, column=1, sticky="w", **pad)
+        ttk.Label(frm_s2, text="本地 llama.cpp-server 路径与 GPU 层数沿用「字幕翻译」页设置",
+                  foreground="gray").grid(row=1, column=2, sticky="w", padx=(12, 10), pady=4)
+
+        # ---- 实时预览：左原文 / 右译文 ----
+        frm_prev = ttk.LabelFrame(parent, text="实时预览（原文 + 译文）")
+        frm_prev.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+        frm_prev.columnconfigure(0, weight=1, uniform="rtcol")
+        frm_prev.columnconfigure(1, weight=1, uniform="rtcol")
+        frm_prev.rowconfigure(1, weight=1)
+
+        top = ttk.Frame(frm_prev)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", padx=6, pady=(4, 2))
+        self.rt_status_lbl = ttk.Label(top, text="● 未开始", foreground="gray")
+        self.rt_status_lbl.pack(side="left")
+        self.rt_clear_btn = ttk.Button(top, text="清空预览", command=self._on_live_clear)
+        self.rt_clear_btn.pack(side="right")
+
+        for col, (title, attr_name) in enumerate((
+                ("原文（ASR 实时识别）", "rt_src_text"),
+                ("译文（Hy-MT3-1.8B）", "rt_dst_text"))):
+            box = ttk.LabelFrame(frm_prev, text=title, padding=4)
+            box.grid(row=1, column=col, sticky="nsew",
+                     padx=(6, 3) if col == 0 else (3, 6), pady=(0, 6))
+            box.columnconfigure(0, weight=1)
+            box.rowconfigure(0, weight=1)
+            text_widget = tk.Text(box, wrap="word", state="disabled", height=12,
+                                  font=("Microsoft YaHei", 10))
+            text_widget.grid(row=0, column=0, sticky="nsew")
+            sb = ttk.Scrollbar(box, command=text_widget.yview)
+            sb.grid(row=0, column=1, sticky="ns")
+            text_widget.configure(yscrollcommand=sb.set)
+            setattr(self, attr_name, text_widget)
+        self.rt_src_text.tag_configure("partial", foreground="#888888")
+        self.rt_dst_text.tag_configure("error", foreground="#c0392b")
+
     def _build_clone_tab(self, parent):
         pad = {"padx": 10, "pady": 4}
 
@@ -1913,6 +2077,31 @@ class CrispASRGui:
             self.status_lbl.config(
                 text=f"主模型: {model}  推测后端: {backend}{aligner_note}", foreground="#555")
 
+    def _refresh_live_status(self):
+        """刷新「实时翻译」页的 ASR 模型提示与固定 Hy-MT3-1.8B 模型状态"""
+        if not hasattr(self, "live_trans_model_lbl"):
+            return
+        path = find_live_translate_model(self.extra_models)
+        if path:
+            self.live_trans_model_lbl.config(
+                text=f"{LIVE_TRANSLATE_MODEL_LABEL}（固定） · 已找到: {os.path.basename(path)}",
+                foreground="green")
+        else:
+            self.live_trans_model_lbl.config(
+                text=f"{LIVE_TRANSLATE_MODEL_LABEL}（固定） · 未找到 "
+                     f"{LIVE_TRANSLATE_MODEL_LABEL}*.gguf（请放入 models 目录）",
+                foreground="#c0392b")
+        model = self.live_asr_model_var.get()
+        if not model:
+            self.live_asr_status_lbl.config(
+                text="未找到 ASR 模型，请点击「模型管理」下载或导入", foreground="#c0392b")
+        else:
+            backend = infer_backend(model)
+            note = ("（实时流式识别仅输出文本、不需要对齐器，按 VAD 断句）"
+                    if backend in ALIGNER_REQUIRED_BACKENDS else "")
+            self.live_asr_status_lbl.config(
+                text=f"推测后端: {backend}{note}", foreground="#555")
+
     def _on_vad_toggle(self):
         enabled = self.use_vad_var.get()
         self.vad_combo.config(state="readonly" if enabled else "disabled")
@@ -2025,6 +2214,17 @@ class CrispASRGui:
                 pass
         self.translate_batch_size.set(int(cfg.get("translate_batch_size", 3)))
         self.translate_delay.set(float(cfg.get("translate_delay", 0.2)))
+        # 实时翻译
+        if cfg.get("live_asr_model"):
+            self.live_asr_model_var.set(cfg["live_asr_model"])
+        live_code = cfg.get("live_source_lang") or cfg.get("lang") or "auto"
+        for label, code in LANGUAGES:
+            if code == live_code:
+                self.live_lang_var.set(label)
+                break
+        live_tgt = cfg.get("live_target_lang") or "中文"
+        if live_tgt in dict(LIVE_TRANSLATE_TARGETS):
+            self.live_target_lang_var.set(live_tgt)
         # 声音克隆（后端固定 qwen3-tts，无需从配置恢复）
         self.clone_model_var.set(cfg.get("clone_model", ""))
         self.clone_voice_path.set(cfg.get("clone_voice_path", ""))
@@ -2092,6 +2292,9 @@ class CrispASRGui:
             "translate_source_lang": ("" if self.translate_source_lang_var.get() == "跟随识别语言"
                                       else self.translate_source_lang_var.get()),
             "translate_enable_thinking": self.translate_enable_thinking.get(),
+            "live_asr_model": self.live_asr_model_var.get(),
+            "live_source_lang": self._live_lang_code(),
+            "live_target_lang": self.live_target_lang_var.get(),
             "clone_backend": self.clone_backend_var.get(),
             "clone_model": self.clone_model_var.get(),
             "clone_voice_path": self.clone_voice_path.get(),
@@ -2235,8 +2438,15 @@ class CrispASRGui:
                 (self.vad_model_var, self.vad_models + VAD_PRESETS, "silero")):
             if var.get() not in values:
                 var.set(values[0] if values else fallback)
+        # 实时翻译页的 ASR 模型下拉与主界面共用同一模型列表
+        self.live_asr_combo["values"] = self.main_models
+        if self.live_asr_model_var.get() not in self.main_models:
+            fallback = (self.model_var.get() if self.model_var.get() in self.main_models
+                        else (self.main_models[0] if self.main_models else ""))
+            self.live_asr_model_var.set(fallback)
         self._sync_clone_model()
         self._refresh_model_status()
+        self._refresh_live_status()
 
     def _model_path(self, value: str) -> str:
         """下拉框显示名 → 模型文件的实际路径（外部导入的模型不在 models 目录）；未知返回空串"""
@@ -2314,12 +2524,14 @@ class CrispASRGui:
 
     # ---------------- 运行 ----------------
     def _on_run(self):
-        """底部「开始」按钮：根据当前标签页分派到转写 / 翻译 / 声音克隆"""
+        """底部「开始」按钮：根据当前标签页分派到转写 / 翻译 / 实时翻译 / 声音克隆"""
         if self.running:
             return
         idx = self.notebook.index("current")
         if idx == self.TAB_CLONE:
             self._on_clone_run()
+        elif idx == self.TAB_LIVE:
+            self._on_live_run()
         elif idx == self.TAB_TRANS:
             self._on_translate_run()
         else:
@@ -2332,6 +2544,8 @@ class CrispASRGui:
         idx = self.notebook.index("current")
         if idx == self.TAB_CLONE:
             self.run_btn.config(text="开始合成")
+        elif idx == self.TAB_LIVE:
+            self.run_btn.config(text="开始实时翻译")
         elif idx == self.TAB_TRANS:
             self.run_btn.config(text="开始翻译")
         else:
@@ -2475,6 +2689,437 @@ class CrispASRGui:
         self.running = False
         self.stop_flag = False
         self.ui_queue.put(self._on_finish_ui)
+
+    # ---------------- 实时翻译运行（两段式管线） ----------------
+    def _live_lang_code(self) -> str:
+        label = self.live_lang_var.get()
+        for l, code in LANGUAGES:
+            if l == label:
+                return code
+        return "auto"
+
+    def _live_source_lang_name(self) -> str:
+        """实时翻译源语言全称（Hy-MT3 用）；识别语言为自动检测时返回空串"""
+        label = self.live_lang_var.get()
+        for l, code in LANGUAGES:
+            if l == label:
+                return "" if code == "auto" else l
+        return ""
+
+    def _rt_ui(self, fn):
+        """把实时预览更新排到主线程执行（worker → ui_queue）"""
+        self.ui_queue.put(fn)
+
+    def _rt_set_state_async(self, session, state, color="gray"):
+        self._rt_ui(lambda: self._rt_set_state(session, state, color))
+
+    def _on_live_clear(self):
+        if self.running:
+            return
+        self._rt_clear_preview()
+        self._rt_set_state(self._rt_session, "未开始", "gray")
+        self._log("已清空实时预览")
+
+    def _rt_clear_preview(self):
+        for widget in (self.rt_src_text, self.rt_dst_text):
+            widget.configure(state="normal")
+            widget.delete("1.0", "end")
+            widget.configure(state="disabled")
+        self._rt_next_row = 1
+        self._rt_final_count = 0
+        self._rt_trans_count = 0
+
+    def _rt_refresh_status(self):
+        if self._rt_state == "监听中":
+            text = (f"● 监听中 · 已识别 {self._rt_final_count} 句 · "
+                    f"已翻译 {self._rt_trans_count} 句")
+        else:
+            text = f"● {self._rt_state}" if self._rt_state else "● 未开始"
+        self.rt_status_lbl.config(text=text, foreground=self._rt_state_color)
+
+    def _rt_set_state(self, session, state, color="gray"):
+        if session != self._rt_session:
+            return
+        self._rt_state = state
+        self._rt_state_color = color
+        self._rt_refresh_status()
+
+    @staticmethod
+    def _rt_write_row(widget, row, content, tag=None):
+        """写入/覆盖预览行：row 超出当前行数时在末尾追加新行，
+        否则只替换该行内容（末行不带尾随换行，避免 Tk 删除时吞掉上一行换行）"""
+        widget.configure(state="normal")
+        last = int(widget.index("end-1c").split(".")[0])
+        if row > last + 1:
+            row = last + 1
+        if row == last + 1:
+            widget.insert("end-1c", "\n" + content)
+        else:
+            widget.delete(f"{row}.0", f"{row}.end")
+            widget.insert(f"{row}.0", content)
+        if tag:
+            widget.tag_add(tag, f"{row}.0", f"{row}.end")
+        widget.configure(state="disabled")
+        widget.see("end")
+
+    @classmethod
+    def _rt_update_row(cls, widget, row, content, tag=None):
+        """替换已存在行的内容（保留行号，供译文回填）"""
+        last = int(widget.index("end-1c").split(".")[0])
+        if row > last:
+            cls._rt_write_row(widget, row, content, tag)
+            return
+        widget.configure(state="normal")
+        widget.delete(f"{row}.0", f"{row}.end")
+        widget.insert(f"{row}.0", content)
+        if tag:
+            widget.tag_add(tag, f"{row}.0", f"{row}.end")
+        widget.configure(state="disabled")
+        widget.see("end")
+
+    @staticmethod
+    def _rt_clean_text(text: str, max_run: int = 2) -> str:
+        """实时文字清洗：单行化 + 压缩重复标点 + 丢弃纯标点/空白内容"""
+        text = re.sub(r"\s*\n\s*", " ", text or "").strip()
+        text = collapse_punct_runs(text, max_run)
+        if re.search(r"[ぁ-んァ-ヶ]", text) or _PUNCT_FLOOD_RE.search(text):
+            text = _deep_clean_text(text)
+        if not has_readable_text(text):
+            return ""
+        return text.strip()
+
+    def _rt_show_partial(self, session, text):
+        if session != self._rt_session:
+            return
+        self._rt_write_row(self.rt_src_text, self._rt_next_row, text, tag="partial")
+
+    def _rt_drop_partial(self, session):
+        if session != self._rt_session:
+            return
+        self._rt_write_row(self.rt_src_text, self._rt_next_row, "")
+
+    def _rt_add_final(self, session, row, text, ts):
+        if session != self._rt_session:
+            return
+        if row != self._rt_next_row:
+            row = self._rt_next_row
+        self._rt_write_row(self.rt_src_text, row, f"[{ts}] {text}")
+        self._rt_write_row(self.rt_dst_text, row, f"[{ts}] （翻译中…）")
+        self._rt_next_row = row + 1
+        self._rt_final_count += 1
+        self._rt_refresh_status()
+
+    def _rt_finish_translation(self, session, row, ts, translated, failed=False):
+        if session != self._rt_session:
+            return
+        if failed:
+            self._rt_update_row(self.rt_dst_text, row, f"[{ts}] （翻译失败）", tag="error")
+        else:
+            translated = re.sub(r"\s*\n\s*", " ", translated or "").strip()
+            self._rt_update_row(self.rt_dst_text, row, f"[{ts}] {translated}")
+        self._rt_trans_count += 1
+        self._rt_refresh_status()
+
+    def _on_live_run(self):
+        """「实时翻译」页：启动两段式实时管线（流式 ASR → 固定 Hy-MT3-1.8B 翻译）"""
+        if self.running:
+            return
+        exe = self._exe_path()
+        if not os.path.isfile(exe):
+            messagebox.showerror(
+                "错误", f"未找到 crispasr.exe：\n{exe}\n\n"
+                         "请点击「字幕转写」页「程序与模型设置」中的「导入」选择 crispasr.exe")
+            return
+        model = self.live_asr_model_var.get().strip()
+        if not model:
+            messagebox.showerror("错误", "请先选择 ASR 模型（可点击「模型管理」下载或导入模型）")
+            return
+        if not self._check_model_file(model, "ASR 模型"):
+            return
+        trans_model = find_live_translate_model(self.extra_models)
+        if not trans_model:
+            messagebox.showerror(
+                "错误", f"未找到固定的实时翻译模型 {LIVE_TRANSLATE_MODEL_LABEL}。\n\n"
+                         f"请将 {LIVE_TRANSLATE_MODEL_LABEL}*.gguf 放入 models 目录后重试：\n{MODELS_DIR}")
+            return
+        server_path = self.llamacpp_server_path.get().strip()
+        if not server_path:
+            messagebox.showwarning(
+                "提示", "请先在「字幕翻译」选项卡的「本地 llama.cpp-server」中设置 server 路径"
+                         "（llama-server.exe）")
+            return
+        if not os.path.isfile(server_path):
+            messagebox.showerror(
+                "错误", f"llama.cpp-server 不存在：\n{server_path}\n\n"
+                         "请在「字幕翻译」选项卡中重新设置本地 llama.cpp-server 路径")
+            return
+        target_label = self.live_target_lang_var.get()
+        target_lang = dict(LIVE_TRANSLATE_TARGETS).get(target_label)
+        if not target_lang:
+            messagebox.showwarning("提示", "请选择翻译语言（中文 / 英文 / 日文）")
+            return
+
+        # 实时识别固定开启 VAD 断句：说完一句才会产生 final 事件送入翻译
+        vad_arg = "silero"
+        if self.vad_models:
+            pick = next((n for n in self.vad_models if "silero" in n.lower()),
+                        self.vad_models[0])
+            p = self._model_path(pick) or os.path.join(MODELS_DIR, pick)
+            if os.path.isfile(p):
+                vad_arg = p
+
+        # 在主线程快照全部配置，工作线程内不再访问 Tk 变量
+        model_path = self._model_path(model) or os.path.join(MODELS_DIR, model)
+        cfg = {
+            "exe": exe,
+            "model_name": model,
+            "model_path": model_path,
+            "backend": infer_backend(model),
+            "external_model": self._is_external_model(model_path),
+            "source_lang_code": self._live_lang_code(),
+            "source_lang_name": self._live_source_lang_name(),
+            "target_lang": target_lang,
+            "server_path": server_path,
+            "translate_model_path": trans_model,
+            "ngl": _var_int(self.llamacpp_ngl, 99),
+            "threads": str(self.threads_var.get() or "4"),
+            "device": self.device_var.get(),
+            "vad_model_arg": vad_arg,
+            "vad_threshold": self.vad_thresh_var.get().strip(),
+            "vad_min_speech_ms": _var_int(self.asr_vad_min_speech_ms, 250),
+            "vad_min_silence_ms": _var_int(self.asr_vad_min_silence_ms, 150),
+            "vad_speech_pad_ms": _var_int(self.asr_vad_speech_pad_ms, 30),
+            "vad_max_speech_s": _var_float(self.asr_vad_max_speech_s, 12.0),
+            "punct_max_run": max(1, _var_int(self.asr_max_punct_run, 2)),
+        }
+
+        self._save_config()
+        self.running = True
+        self.stop_flag = False
+        self._rt_session += 1
+        session = self._rt_session
+        self._rt_clear_preview()
+        self._rt_state = "启动中…"
+        self._rt_state_color = "#b8860b"
+        self._rt_refresh_status()
+        self.run_btn.config(state="disabled")
+        self.cancel_btn.config(state="normal")
+        self.rt_clear_btn.config(state="disabled")
+        self.progress["mode"] = "indeterminate"
+        self.progress.start(12)
+        self.progress_pct.set("--")
+        self.progress_var.set("实时监听中...")
+        self._log("═══ 实时翻译：两段式管线（流式 ASR → Hy-MT3-1.8B）═══")
+        self._log(f"第 1 段 ASR: {model}（后端 {cfg['backend']}，语言 {self.live_lang_var.get()}）")
+        self._log(f"第 2 段 翻译: {trans_model} → {target_label}")
+        threading.Thread(target=self._do_live_translate, args=(session, cfg),
+                         daemon=True).start()
+
+    def _do_live_translate(self, session, cfg):
+        """实时翻译工作线程：crispasr 麦克风流式 ASR → 队列 → Hy-MT3-1.8B 翻译"""
+        asr_proc = None
+        llama_proc = None
+        trans_q = queue.Queue()
+        trans_thread = None
+        t_start = time.time()
+        try:
+            # ---- 启动固定模型的 llama.cpp-server（Hy-MT3-1.8B） ----
+            self._rt_set_state_async(session, "启动翻译模型 Hy-MT3-1.8B …", "#b8860b")
+            port = find_free_port()
+            base_url = f"http://127.0.0.1:{port}/v1"
+            self._log(f"正在启动实时翻译服务（{LIVE_TRANSLATE_MODEL_LABEL}，端口 {port}）...")
+            try:
+                llama_proc = start_llamacpp_server(
+                    cfg["server_path"], cfg["translate_model_path"], port,
+                    ngl=cfg["ngl"], on_log=self._log)
+            except Exception as e:
+                self._log(f"❌ 启动实时翻译模型失败: {e}")
+                self._rt_set_state_async(session, "启动失败（翻译模型）", "#c0392b")
+                return
+            self.live_llamacpp_proc = llama_proc
+            if self.stop_flag:
+                return
+
+            # ---- 第 2 段：翻译线程（顺序消费 final 句队列，携带上文背景） ----
+            def translator_worker():
+                history = []        # [(原文, 译文)] 最近若干句，作为上下文背景
+                while True:
+                    job = trans_q.get()
+                    if job is None or self.stop_flag:
+                        break
+                    row, text, ts = job
+                    bg_blocks = []
+                    if history:
+                        bg_blocks.append("[上文·原文]\n" + "\n".join(o for o, _ in history))
+                        bg_blocks.append("[上文·译文]\n" + "\n".join(t or o for o, t in history))
+                    background = "\n".join(bg_blocks)
+                    try:
+                        out = translate_text(
+                            text, base_url, "local", "not-needed",
+                            background_text=background,
+                            target_lang=cfg["target_lang"],
+                            max_retries=2,
+                            source_lang=cfg["source_lang_name"],
+                            sampling=TRANSLATE_SAMPLING_LOCAL,
+                            enable_thinking=False)
+                    except Exception as e:
+                        self._log(f"⚠ 实时翻译失败: {text}（{e}）")
+                        self._rt_ui(lambda s=session, r=row, t=ts:
+                                    self._rt_finish_translation(s, r, t, "", failed=True))
+                        continue
+                    history.append((text, out))
+                    if len(history) > LIVE_TRANSLATE_CONTEXT:
+                        history = history[-LIVE_TRANSLATE_CONTEXT:]
+                    self._log(f"[实时翻译] {text} → {out}")
+                    self._rt_ui(lambda s=session, r=row, t=ts, o=out:
+                                self._rt_finish_translation(s, r, t, o))
+
+            trans_thread = threading.Thread(target=translator_worker, daemon=True)
+            trans_thread.start()
+
+            # ---- 第 1 段：crispasr 麦克风流式识别（JSON-Lines 事件） ----
+            cmd = [cfg["exe"], "--live", "--vad", "-vm", cfg["vad_model_arg"],
+                   "--stream-json", "--stream-realtime"]
+            if cfg["backend"] != "whisper":
+                cmd += ["--backend", cfg["backend"]]
+            cmd += ["-m", cfg["model_path"]]
+            if cfg["external_model"]:
+                cmd += ["--cache-dir", MODELS_DIR]
+            cmd += ["-l", cfg["source_lang_code"], "-t", cfg["threads"]]
+            # VAD 细分参数：沿用「字幕转写」页的防幻觉设置
+            thr = cfg.get("vad_threshold") or ""
+            try:
+                float(thr)
+                if thr:
+                    cmd += ["-vt", thr]
+            except ValueError:
+                pass
+            if cfg["vad_min_speech_ms"] > 0:
+                cmd += ["-vspd", str(cfg["vad_min_speech_ms"])]
+            if cfg["vad_min_silence_ms"] > 0:
+                cmd += ["-vsd", str(cfg["vad_min_silence_ms"])]
+            if cfg["vad_speech_pad_ms"] > 0:
+                cmd += ["-vp", str(cfg["vad_speech_pad_ms"])]
+            if cfg["vad_max_speech_s"] > 0:
+                cmd += ["-vmsd", str(cfg["vad_max_speech_s"])]
+            dev = cfg["device"]
+            if dev.startswith("GPU"):
+                cmd += ["--gpu-backend", "vulkan"]
+            elif dev.startswith("CPU"):
+                cmd += ["-ng"]
+
+            self._log("命令: " + subprocess.list2cmdline(cmd))
+            asr_proc = subprocess.Popen(
+                cmd, cwd=APP_DIR,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace",
+                bufsize=1, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.process = asr_proc
+
+            # stderr 单独守护线程消费（过滤 VAD 模型加载刷屏），防止管道写满阻塞
+            def drain_stderr(proc):
+                try:
+                    for line in iter(proc.stderr.readline, ""):
+                        line = line.rstrip()
+                        if not line or line.startswith("whisper_vad_"):
+                            continue
+                        self._log(f"[ASR] {line}")
+                except Exception:
+                    pass
+
+            threading.Thread(target=drain_stderr, args=(asr_proc,), daemon=True).start()
+            self._rt_set_state_async(session, "监听中", "green")
+
+            next_row = 1
+            last_partial = ""
+            last_final = ""
+            for raw in asr_proc.stdout:
+                if self.stop_flag:
+                    break
+                raw = raw.strip()
+                if not raw:
+                    continue
+                if not raw.startswith("{"):
+                    self._log(f"[ASR] {raw}")
+                    continue
+                try:
+                    evt = json.loads(raw)
+                except Exception:
+                    self._log(f"[ASR] {raw}")
+                    continue
+                etype = evt.get("type")
+                if etype == "partial":
+                    text = self._rt_clean_text(evt.get("text", ""), cfg["punct_max_run"])
+                    if text and text != last_partial:
+                        last_partial = text
+                        self._rt_ui(lambda s=session, t=text: self._rt_show_partial(s, t))
+                elif etype == "final":
+                    last_partial = ""
+                    text = self._rt_clean_text(evt.get("text", ""), cfg["punct_max_run"])
+                    if not text or text == last_final:
+                        # 纯标点/空白或与上一句完全相同的重复输出：丢弃并清掉临时行
+                        self._rt_ui(lambda s=session: self._rt_drop_partial(s))
+                        continue
+                    last_final = text
+                    row = next_row
+                    next_row += 1
+                    ts = time.strftime("%H:%M:%S")
+                    self._rt_ui(lambda s=session, r=row, t=text, tss=ts:
+                                self._rt_add_final(s, r, t, tss))
+                    trans_q.put((row, text, ts))
+                # silence 事件仅表示当前静音，无需处理
+
+            try:
+                rc = asr_proc.wait(timeout=5)
+            except Exception:
+                rc = -1
+            if self.stop_flag:
+                self._log("⏹ 实时翻译已停止")
+            else:
+                self._log(f"实时识别进程已退出（退出码 {rc}）")
+        except Exception as e:
+            self._log(f"❌ 实时翻译出错: {e}")
+            import traceback
+            self._log(traceback.format_exc())
+        finally:
+            trans_q.put(None)
+            if asr_proc is not None and asr_proc.poll() is None:
+                try:
+                    asr_proc.terminate()
+                    try:
+                        asr_proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        asr_proc.kill()
+                except Exception:
+                    pass
+            if self.process is asr_proc:
+                self.process = None
+            # 先等翻译线程把队列里剩余句子翻完，再停翻译服务
+            if trans_thread is not None:
+                if self.stop_flag:
+                    trans_thread.join(timeout=1.0)
+                else:
+                    # 正常结束：等剩余句子翻译完（最长 30s，取消可提前打断）
+                    deadline = time.time() + 30.0
+                    while (trans_thread.is_alive() and not self.stop_flag
+                           and time.time() < deadline):
+                        trans_thread.join(timeout=0.2)
+                    trans_thread.join(timeout=1.0)
+            if llama_proc is not None:
+                stop_llamacpp_server(llama_proc, self._log)
+                if self.live_llamacpp_proc is llama_proc:
+                    self.live_llamacpp_proc = None
+            elapsed = time.time() - t_start
+            self._log(f"═══ 实时翻译结束（本次耗时 {elapsed:.1f}s）═══")
+
+            def _finish():
+                self._rt_set_state(session, "已停止", "gray")
+                self._rt_session += 1      # 使旧会话的迟到回调失效
+
+            self._rt_ui(_finish)
+            self.running = False
+            self.stop_flag = False
+            self.ui_queue.put(self._on_finish_ui)
 
     # ---------------- 声音克隆运行 ----------------
     def _on_clone_run(self):
@@ -3120,14 +3765,22 @@ class CrispASRGui:
         self.stop_flag = True
         if self.process and self.process.poll() is None:
             self.process.terminate()
+        if self.running and self.notebook.index("current") == self.TAB_LIVE:
+            self._rt_state = "正在停止…"
+            self._rt_state_color = "#b8860b"
+            self._rt_refresh_status()
         self._log("正在停止...")
 
     def _on_finish_ui(self):
-        self.run_btn.config(state="normal")
-        self.cancel_btn.config(state="disabled")
+        self.progress.stop()
+        self.progress["mode"] = "determinate"
         self.progress["value"] = 0
         self.progress_pct.set("0%")
         self.progress_var.set("就绪")
+        self.run_btn.config(state="normal")
+        self.cancel_btn.config(state="disabled")
+        if hasattr(self, "rt_clear_btn"):
+            self.rt_clear_btn.config(state="normal")
         self._on_tab_changed()
 
     def _on_close(self):
@@ -3137,6 +3790,9 @@ class CrispASRGui:
             self._on_cancel()
         self._save_config()
         self._stop_llamacpp()
+        if self.live_llamacpp_proc is not None:
+            stop_llamacpp_server(self.live_llamacpp_proc, None)
+            self.live_llamacpp_proc = None
         self.root.destroy()
 
 
