@@ -148,6 +148,13 @@ DEFAULT_CONFIG = {
     "live_mic_device": "",               # 实时翻译麦克风设备名（空 = 系统默认麦克风）
     "live_source_lang": "auto",
     "live_target_lang": "中文",
+    # 实时翻译专用 VAD 断句参数（与「字幕转写」页的设置相互独立）
+    "live_vad_model": "",                # VAD 模型文件名或内置预设名（空 = 自动选 silero）
+    "live_vad_thresh": "0.5",
+    "live_vad_min_speech_ms": 250,
+    "live_vad_min_silence_ms": 150,
+    "live_vad_speech_pad_ms": 30,
+    "live_vad_max_speech_s": 12.0,
     # 声音克隆 (Qwen3-TTS)
     "clone_backend": "qwen3-tts",
     "clone_model": "",
@@ -1462,6 +1469,13 @@ class CrispASRGui:
         self._live_mics_loaded = False          # 是否已自动枚举过麦克风
         self.live_lang_var = tk.StringVar(value="自动检测")
         self.live_target_lang_var = tk.StringVar(value="中文")
+        # 实时翻译专用 VAD 断句参数（与「字幕转写」页相互独立）
+        self.live_vad_model_var = tk.StringVar(value=c.get("live_vad_model", ""))
+        self.live_vad_thresh_var = tk.StringVar(value=str(c.get("live_vad_thresh", "0.5")))
+        self.live_vad_min_speech_ms = tk.IntVar(value=int(c.get("live_vad_min_speech_ms", 250)))
+        self.live_vad_min_silence_ms = tk.IntVar(value=int(c.get("live_vad_min_silence_ms", 150)))
+        self.live_vad_speech_pad_ms = tk.IntVar(value=int(c.get("live_vad_speech_pad_ms", 30)))
+        self.live_vad_max_speech_s = tk.DoubleVar(value=float(c.get("live_vad_max_speech_s", 12.0)))
 
         # 声音克隆 (Qwen3-TTS)
         self.clone_backend_var = tk.StringVar(value="qwen3-tts")
@@ -1956,8 +1970,48 @@ class CrispASRGui:
             text="说明：实时识别固定开启 VAD 断句（说完一句即输出原文并送入翻译）；"
                  "指定麦克风由 ffmpeg dshow 采集 16kHz 单声道 PCM 后喂给 crispasr --stream"
                  "（ffmpeg 优先从 PATH 自动查找，找不到时在「字幕转写」页「程序与模型设置」中手动选择）；"
-                 "GPU 设备 / 线程数 / VAD 参数沿用「字幕转写」页设置").grid(
+                 "GPU 设备 / 线程数沿用「字幕转写」页设置，VAD 断句参数在下方单独设置").grid(
             row=4, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
+
+        # ---- VAD 断句参数（实时翻译页独立设置，不影响「字幕转写」页） ----
+        frm_vad = ttk.LabelFrame(
+            parent, text="VAD 断句参数（实时识别固定开启 VAD，静音超过「静音切段」即判定一句结束）")
+        frm_vad.pack(fill="x", padx=10, pady=4)
+
+        ttk.Label(frm_vad, text="VAD 模型:").grid(row=0, column=0, sticky="e", **pad)
+        self.live_vad_combo = ttk.Combobox(
+            frm_vad, textvariable=self.live_vad_model_var,
+            values=list(self.vad_models) + list(VAD_PRESETS), width=26)
+        self.live_vad_combo.grid(row=0, column=1, sticky="w", **pad)
+        ttk.Label(frm_vad, text="阈值:").grid(row=0, column=2, sticky="e", **pad)
+        self.live_vad_thresh = ttk.Spinbox(
+            frm_vad, from_=0.1, to=0.9, increment=0.05,
+            textvariable=self.live_vad_thresh_var, width=6)
+        self.live_vad_thresh.grid(row=0, column=3, sticky="w", **pad)
+
+        ttk.Label(frm_vad, text="最短语音(ms):").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Spinbox(frm_vad, from_=0, to=5000, increment=50,
+                    textvariable=self.live_vad_min_speech_ms, width=7).grid(
+            row=1, column=1, sticky="w", **pad)
+        ttk.Label(frm_vad, text="静音切段(ms):").grid(row=1, column=2, sticky="e", **pad)
+        ttk.Spinbox(frm_vad, from_=0, to=3000, increment=50,
+                    textvariable=self.live_vad_min_silence_ms, width=7).grid(
+            row=1, column=3, sticky="w", **pad)
+
+        ttk.Label(frm_vad, text="语音补边(ms):").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Spinbox(frm_vad, from_=0, to=1000, increment=10,
+                    textvariable=self.live_vad_speech_pad_ms, width=6).grid(
+            row=2, column=1, sticky="w", **pad)
+        ttk.Label(frm_vad, text="最长语音段(秒):").grid(row=2, column=2, sticky="e", **pad)
+        ttk.Spinbox(frm_vad, from_=2, to=120, increment=1,
+                    textvariable=self.live_vad_max_speech_s, width=5).grid(
+            row=2, column=3, sticky="w", **pad)
+
+        ttk.Label(frm_vad, foreground="gray", justify="left", wraplength=740,
+                  text="说明：对应 crispasr --vad 参数（-vm / -vt / -vspd / -vsd / -vp / -vmsd）；"
+                       "「VAD 模型」可选 models 目录中的模型文件名，或直接输入内置预设名"
+                       "（auto / silero / firered / marblenet / webrtc / whisper-vad）").grid(
+            row=3, column=0, columnspan=4, sticky="w", padx=10, pady=(0, 4))
 
         # ---- 第 2 段：翻译（固定 Hy-MT3-1.8B） ----
         frm_s2 = ttk.LabelFrame(parent, text="第 2 段 · 实时翻译（翻译模型固定为 Hy-MT3-1.8B）")
@@ -2288,6 +2342,13 @@ class CrispASRGui:
         live_tgt = cfg.get("live_target_lang") or "中文"
         if live_tgt in dict(LIVE_TRANSLATE_TARGETS):
             self.live_target_lang_var.set(live_tgt)
+        # 实时翻译专用 VAD 断句参数
+        self.live_vad_model_var.set(str(cfg.get("live_vad_model", "") or ""))
+        self.live_vad_thresh_var.set(str(cfg.get("live_vad_thresh", "0.5")))
+        self.live_vad_min_speech_ms.set(int(cfg.get("live_vad_min_speech_ms", 250)))
+        self.live_vad_min_silence_ms.set(int(cfg.get("live_vad_min_silence_ms", 150)))
+        self.live_vad_speech_pad_ms.set(int(cfg.get("live_vad_speech_pad_ms", 30)))
+        self.live_vad_max_speech_s.set(float(cfg.get("live_vad_max_speech_s", 12.0)))
         # 声音克隆（后端固定 qwen3-tts，无需从配置恢复）
         self.clone_model_var.set(cfg.get("clone_model", ""))
         self.clone_voice_path.set(cfg.get("clone_voice_path", ""))
@@ -2354,6 +2415,12 @@ class CrispASRGui:
             "live_mic_device": self._live_mic_device(),
             "live_source_lang": self._live_lang_code(),
             "live_target_lang": self.live_target_lang_var.get(),
+            "live_vad_model": self.live_vad_model_var.get().strip(),
+            "live_vad_thresh": self.live_vad_thresh_var.get().strip(),
+            "live_vad_min_speech_ms": _var_int(self.live_vad_min_speech_ms, 250),
+            "live_vad_min_silence_ms": _var_int(self.live_vad_min_silence_ms, 150),
+            "live_vad_speech_pad_ms": _var_int(self.live_vad_speech_pad_ms, 30),
+            "live_vad_max_speech_s": _var_float(self.live_vad_max_speech_s, 12.0),
             "clone_backend": self.clone_backend_var.get(),
             "clone_model": self.clone_model_var.get(),
             "clone_voice_path": self.clone_voice_path.get(),
@@ -2553,6 +2620,14 @@ class CrispASRGui:
             fallback = (self.model_var.get() if self.model_var.get() in self.main_models
                         else (self.main_models[0] if self.main_models else ""))
             self.live_asr_model_var.set(fallback)
+        # 实时翻译页的 VAD 模型下拉与「字幕转写」页共用同一批 VAD 模型/预设
+        live_vad_values = self.vad_models + VAD_PRESETS
+        self.live_vad_combo["values"] = live_vad_values
+        if self.live_vad_model_var.get() not in live_vad_values:
+            # 未选择/选择已失效时：优先 silero 模型文件，其次第一个本地 VAD，最后内置预设 silero
+            self.live_vad_model_var.set(
+                next((n for n in self.vad_models if "silero" in n.lower()),
+                     self.vad_models[0] if self.vad_models else "silero"))
         self._sync_clone_model()
         self._refresh_model_status()
         self._refresh_live_status()
@@ -3040,13 +3115,14 @@ class CrispASRGui:
             return
 
         # 实时识别固定开启 VAD 断句：说完一句才会产生 final 事件送入翻译
-        vad_arg = "silero"
-        if self.vad_models:
-            pick = next((n for n in self.vad_models if "silero" in n.lower()),
-                        self.vad_models[0])
-            p = self._model_path(pick) or os.path.join(MODELS_DIR, pick)
-            if os.path.isfile(p):
-                vad_arg = p
+        # VAD 模型/阈值/切段参数取「实时翻译」页自己的设置（与「字幕转写」页相互独立）
+        vad_sel = self.live_vad_model_var.get().strip() or "silero"
+        if vad_sel in self.vad_models:
+            if not self._check_model_file(vad_sel, "VAD 模型"):
+                return
+            vad_arg = self._model_path(vad_sel) or os.path.join(MODELS_DIR, vad_sel)
+        else:
+            vad_arg = vad_sel
 
         # 在主线程快照全部配置，工作线程内不再访问 Tk 变量
         model_path = self._model_path(model) or os.path.join(MODELS_DIR, model)
@@ -3066,11 +3142,11 @@ class CrispASRGui:
             "threads": str(self.threads_var.get() or "4"),
             "device": self.device_var.get(),
             "vad_model_arg": vad_arg,
-            "vad_threshold": self.vad_thresh_var.get().strip(),
-            "vad_min_speech_ms": _var_int(self.asr_vad_min_speech_ms, 250),
-            "vad_min_silence_ms": _var_int(self.asr_vad_min_silence_ms, 150),
-            "vad_speech_pad_ms": _var_int(self.asr_vad_speech_pad_ms, 30),
-            "vad_max_speech_s": _var_float(self.asr_vad_max_speech_s, 12.0),
+            "vad_threshold": self.live_vad_thresh_var.get().strip(),
+            "vad_min_speech_ms": _var_int(self.live_vad_min_speech_ms, 250),
+            "vad_min_silence_ms": _var_int(self.live_vad_min_silence_ms, 150),
+            "vad_speech_pad_ms": _var_int(self.live_vad_speech_pad_ms, 30),
+            "vad_max_speech_s": _var_float(self.live_vad_max_speech_s, 12.0),
             "punct_max_run": max(1, _var_int(self.asr_max_punct_run, 2)),
         }
 
@@ -3092,6 +3168,9 @@ class CrispASRGui:
         self.progress_var.set("实时监听中...")
         self._log("═══ 实时翻译：两段式管线（流式 ASR → Hy-MT3-1.8B）═══")
         self._log(f"第 1 段 ASR: {model}（后端 {cfg['backend']}，语言 {self.live_lang_var.get()}）")
+        self._log(f"VAD: {os.path.basename(vad_arg) or vad_arg}（阈值 {cfg['vad_threshold']}，"
+                  f"最短语音 {cfg['vad_min_speech_ms']}ms，静音切段 {cfg['vad_min_silence_ms']}ms，"
+                  f"补边 {cfg['vad_speech_pad_ms']}ms，最长 {cfg['vad_max_speech_s']}s）")
         self._log(f"麦克风: {mic_device or '系统默认'}")
         self._log(f"第 2 段 翻译: {trans_model} → {target_label}")
         threading.Thread(target=self._do_live_translate, args=(session, cfg),
@@ -3172,7 +3251,7 @@ class CrispASRGui:
             if cfg["external_model"]:
                 cmd += ["--cache-dir", MODELS_DIR]
             cmd += ["-l", cfg["source_lang_code"], "-t", cfg["threads"]]
-            # VAD 细分参数：沿用「字幕转写」页的防幻觉设置
+            # VAD 细分参数：使用「实时翻译」页的 VAD 断句设置
             thr = cfg.get("vad_threshold") or ""
             try:
                 float(thr)
@@ -3563,11 +3642,17 @@ class CrispASRGui:
         base = os.path.splitext(input_path)[0]
         srt_path = base + ".srt"
 
+        # 单文件进度分配：开启翻译时识别与翻译各占 50%，不翻译时识别占 100%
+        translate_on = self.translate_enabled_var.get()
+        asr_span = 0.5 if translate_on else 1.0
+
         # ---- 阶段 1: 识别 ----
         self._log("═══ 阶段 1/2: 字幕识别 ═══")
         target = input_path
         ext = os.path.splitext(input_path)[1].lower()
         if ext in VIDEO_EXTS or ext in AUDIO_EXTS:
+            self._update_progress(int(file_idx / total_files * 100),
+                                  f"预处理 {file_idx + 1}/{total_files}")
             # 用 ffmpeg 统一预处理为 16kHz/单声道/16-bit WAV（不分割，整段识别）
             self._log("用 ffmpeg 预处理音频（16kHz 单声道，不分割）...")
             # align_to_container=True：自动校正音轨时间戳错标导致的时间轴漂移
@@ -3576,24 +3661,27 @@ class CrispASRGui:
                 self._log("❌ 音频预处理失败")
                 return
 
-        ok = self._run_crispasr(target, srt_path, model)
+        ok = self._run_crispasr(target, srt_path, model, file_idx, total_files, asr_span)
         if not ok:
             self._log("❌ 识别失败，跳过翻译")
             return
         self._log(f"字幕已保存: {srt_path}")
+        # 识别阶段收尾：进度推进到该文件识别阶段末尾
+        self._update_progress(int((file_idx + asr_span) / total_files * 100),
+                              f"转写完成 {file_idx + 1}/{total_files}")
 
         # ---- 阶段 2: 翻译 ----
-        if not self.translate_enabled_var.get():
+        if not translate_on:
             self._log("已跳过翻译（未启用）")
             return
 
         self._log("═══ 阶段 2/2: 翻译字幕 ═══")
-        self._translate_srt(srt_path, file_idx, total_files, base_off=0.7)
+        self._translate_srt(srt_path, file_idx, total_files, base_off=asr_span)
 
     def _translate_srt(self, srt_path: str, file_idx: int, total_files: int,
                        base_off: float = 0.0):
         """翻译单个 SRT：读取 → 翻译 → 保存 <base>.zh.srt。
-        base_off 为该文件进度中翻译阶段的起始占比（ASR 流程 0.7，仅翻译 0）。"""
+        base_off 为该文件进度中翻译阶段的起始占比（转写+翻译流程 0.5，仅翻译 0）。"""
         base = os.path.splitext(srt_path)[0]
         zh_path = base + ".zh.srt"
         if os.path.abspath(zh_path) == os.path.abspath(srt_path):
@@ -3612,7 +3700,8 @@ class CrispASRGui:
             self._log("没有可翻译的字幕")
             return
         self._log(f"共 {len(subtitles)} 条字幕，开始翻译...")
-        self._update_progress(int((file_idx + base_off) / total_files * 100), "翻译中...")
+        self._update_progress(int((file_idx + base_off) / total_files * 100),
+                              f"翻译 {file_idx + 1}/{total_files}")
 
         is_local = self.translate_mode_var.get() == "local"
         if is_local:
@@ -3631,7 +3720,7 @@ class CrispASRGui:
         def on_trans_progress(done, total):
             pct = int((file_idx + base_off + (done / total) * (1.0 - base_off))
                       / total_files * 100)
-            self._update_progress(pct, f"翻译: {done}/{total}")
+            self._update_progress(pct, f"翻译 {file_idx + 1}/{total_files}: {done}/{total}")
 
         result = translate_subtitles(
             subtitles, model_name, base_url, api_key,
@@ -3659,8 +3748,11 @@ class CrispASRGui:
         write_srt(result["subtitles"], zh_path)
         self._log(f"翻译字幕已保存: {zh_path}")
 
-    def _run_crispasr(self, target: str, srt_path: str, model: str) -> bool:
-        """运行 crispasr 生成 srt，返回是否成功"""
+    def _run_crispasr(self, target: str, srt_path: str, model: str,
+                      file_idx: int = 0, total_files: int = 1, span: float = 1.0) -> bool:
+        """运行 crispasr 生成 srt，返回是否成功。
+        span 为该文件进度中识别阶段的占比（开启翻译时 0.5，否则 1.0）；
+        -pp 会在识别过程中输出「progress =  N%」，据此把识别进度映射到进度条。"""
         cmd = [self._exe_path()]
         # 后端由模型文件名自动推断（GUI 不再提供手动选择）
         if infer_backend(model) != "whisper":
@@ -3756,6 +3848,8 @@ class CrispASRGui:
             cmd += ["-ng"]
 
         self._log("命令: " + subprocess.list2cmdline(cmd))
+        self._update_progress(int(file_idx / total_files * 100),
+                              f"转写 {file_idx + 1}/{total_files}: 0%")
 
         self.process = subprocess.Popen(
             cmd, cwd=APP_DIR,
@@ -3763,12 +3857,34 @@ class CrispASRGui:
             text=True, encoding="utf-8", errors="replace",
             bufsize=1, creationflags=subprocess.CREATE_NO_WINDOW)
 
+        # 识别进度：crispasr -pp 每完成一个切片（约 30s 音频）输出一行
+        #   crispasr: progress =  50% (1/2 slices)
+        # whisper 后端还会输出 whisper_print_progress_callback: progress =  10%
+        # 把识别百分比映射到本文件的识别阶段区间 [0, span]，并保持单调不回退
+        progress_re = re.compile(r"progress\s*=\s*(\d+)\s*%")
+        last_asr_pct = -1
+
+        def report_asr_progress(pct: int):
+            nonlocal last_asr_pct
+            pct = max(0, min(100, pct))
+            if pct <= last_asr_pct:
+                return
+            last_asr_pct = pct
+            overall = int((file_idx + (pct / 100.0) * span) / total_files * 100)
+            self._update_progress(overall,
+                                  f"转写 {file_idx + 1}/{total_files}: {pct}%")
+
         for line in self.process.stdout:
             if self.stop_flag:
                 break
             line = line.rstrip("\n")
-            if line.strip():
-                self._log(line)
+            if not line.strip():
+                continue
+            m = progress_re.search(line)
+            if m:
+                report_asr_progress(int(m.group(1)))
+                continue
+            self._log(line)
 
         self.process.wait()
         self.process = None
