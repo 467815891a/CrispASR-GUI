@@ -7,7 +7,7 @@ crispasr 图形界面 (tkinter)
 - 声音克隆参考音频同样自动用 ffmpeg 归一化为标准 WAV（修复 24-bit/48k/立体声导致 bake voice 失败）
 - 「字幕转写」可选：识别完成后自动翻译字幕（生成 .zh.srt）
 - 「字幕翻译」选项卡：批量添加 SRT 字幕，用大模型翻译（本地 crispasr 翻译服务 / 远程 API，OpenAI 兼容）
-- 「实时翻译」选项卡：两段式实时管线（crispasr 麦克风流式 ASR → 固定 Hy-MT3-1.8B 翻译），双栏实时预览原文与译文
+- 「实时翻译」选项卡：两段式实时管线（crispasr 麦克风流式 ASR → 固定 Hy-MT3-1.8B 翻译），支持选择麦克风，双栏实时预览原文与译文
 - 字幕转写的任务列表也支持 .srt 字幕文件：按「仅翻译」处理（不识别），直接生成 .zh.srt
 """
 
@@ -99,6 +99,8 @@ TRANSLATE_MODEL_KEY = "hy-mt3-1.8b"
 TRANSLATE_MODEL_LABEL = "Hy-MT3-1.8B"
 # 实时翻译随每句携带的上文句数（原文/译文各 N 句作为背景信息）
 LIVE_TRANSLATE_CONTEXT = 3
+# 实时翻译麦克风下拉框的默认项（选中它时沿用 crispasr --live 直接采集系统默认麦克风）
+LIVE_MIC_DEFAULT = "默认麦克风（系统默认）"
 
 # 这些后端自身不输出原生时间戳，必须借助 CTC 对齐器(-am)才能生成字幕时间戳
 ALIGNER_REQUIRED_BACKENDS = {"qwen3", "qwen3-1.7b", "voxtral", "voxtral4b",
@@ -130,7 +132,6 @@ DEFAULT_CONFIG = {
     "translate_enabled": True,
     "translate_mode": "local",           # local | remote
     "local_translate_model": "",         # 本地翻译模型 GGUF（空 = 自动选用 models 中的 Hy-MT3）
-    "local_translate_port": 8080,        # 本地 crispasr 翻译服务端口
     "local_translate_gpu_layers": -1,    # --chat-gpu-layers：-1 全部放 GPU，0 仅 CPU
     "remote_api_url": "https://api.openai.com/v1",
     "remote_api_key": "",
@@ -144,6 +145,7 @@ DEFAULT_CONFIG = {
     "translate_source_lang": "",         # 留空 = 跟随识别语言（auto 时不指定）
     # 实时翻译（两段式管线：流式 ASR → 固定 Hy-MT3-1.8B 翻译）
     "live_asr_model": "",
+    "live_mic_device": "",               # 实时翻译麦克风设备名（空 = 系统默认麦克风）
     "live_source_lang": "auto",
     "live_target_lang": "中文",
     # 声音克隆 (Qwen3-TTS)
@@ -156,6 +158,8 @@ DEFAULT_CONFIG = {
     "clone_source_lang": "",
     # 外部 crispasr.exe 路径（空 = 使用本目录下的 crispasr.exe）
     "crispasr_exe_path": "",
+    # ffmpeg.exe 路径（空 = 自动在 PATH 中查找；PATH 找不到时使用这里手动选择的路径）
+    "ffmpeg_path": "",
     # 外部导入的模型文件（绝对路径列表，只登记路径不复制文件）
     "extra_models": [],
     "hf_endpoint": DEFAULT_HF_ENDPOINT,
@@ -395,10 +399,59 @@ def find_translate_model(extra_paths=None) -> str:
 
 
 def find_free_port() -> int:
-    """向系统申请一个空闲的本地 TCP 端口（实时翻译的本地 crispasr 翻译服务使用）"""
+    """向系统申请一个空闲的本地 TCP 端口（本地 crispasr 翻译服务使用）"""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def resolve_ffmpeg(manual_path: str = "") -> str:
+    """查找 ffmpeg：优先自动在 PATH 中查找；PATH 找不到时用手动指定的路径；都没有返回空串"""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    p = (manual_path or "").strip()
+    if p:
+        p = os.path.normpath(p if os.path.isabs(p) else os.path.join(APP_DIR, p))
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def resolve_ffprobe(ffmpeg_path: str = "") -> str:
+    """查找 ffprobe：优先在 PATH 中查找；PATH 找不到时尝试 ffmpeg 同目录"""
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    ffmpeg = resolve_ffmpeg(ffmpeg_path)
+    if ffmpeg:
+        for name in ("ffprobe.exe", "ffprobe"):
+            cand = os.path.join(os.path.dirname(ffmpeg), name)
+            if os.path.isfile(cand):
+                return cand
+    return ""
+
+
+def list_microphones(ffmpeg_path: str = "") -> list[str]:
+    """枚举本机音频输入设备名（Windows 下用 ffmpeg dshow；找不到 ffmpeg 时返回空列表）"""
+    ffmpeg = resolve_ffmpeg(ffmpeg_path)
+    if not ffmpeg:
+        return []
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=20)
+        out = proc.stdout.decode("utf-8", errors="replace")
+    except Exception:
+        return []
+    devices = []
+    # 输出形如：[in#0 @ ...] "麦克风 (WO Mic Device)" (audio)
+    for line in out.splitlines():
+        m = re.search(r'\]\s+"([^"]+)"\s+\(audio\)', line)
+        if m and m.group(1) not in devices:
+            devices.append(m.group(1))
+    return devices
 
 
 def _var_int(var, default: int = 0) -> int:
@@ -1310,7 +1363,9 @@ class CrispASRGui:
 
         self.process: subprocess.Popen | None = None       # crispasr 进程
         self.translate_server_proc: subprocess.Popen | None = None  # 本地字幕翻译服务（crispasr --server）
+        self.translate_server_port: int = 0  # 本地字幕翻译服务当前监听的端口（自动分配）
         self.live_translate_proc: subprocess.Popen | None = None  # 实时翻译专用 crispasr 翻译服务
+        self.live_capture_proc: subprocess.Popen | None = None    # 实时翻译指定麦克风时的 ffmpeg 采集进程
         self.running = False
         self.stop_flag = False
         self.log_queue = queue.Queue()
@@ -1335,6 +1390,7 @@ class CrispASRGui:
             # 未配置本地翻译模型时，默认选用 models 目录中的 Hy-MT3-1.8B
             self.local_translate_model.set(find_translate_model(self.extra_models))
         self._refresh_exe_status()
+        self._refresh_ffmpeg_status()
         self._refresh_model_status()
         self._on_vad_toggle()
         self._on_translate_mode_change()
@@ -1348,6 +1404,9 @@ class CrispASRGui:
         # 外部 crispasr.exe 路径（空 = 本目录下的 crispasr.exe）
         self.exe_path_var = tk.StringVar()
         self.exe_path_var.trace_add("write", lambda *_: self._refresh_exe_status())
+        # ffmpeg.exe 路径（留空 = 自动从 PATH 查找；PATH 找不到时由此处手动指定）
+        self.ffmpeg_path_var = tk.StringVar()
+        self.ffmpeg_path_var.trace_add("write", lambda *_: self._refresh_ffmpeg_status())
         # 模型下载源（镜像站点）
         self.hf_endpoint_var = tk.StringVar(value=c.get("hf_endpoint", DEFAULT_HF_ENDPOINT))
         # 外部导入的模型（绝对路径）；_model_resolve：下拉框显示名（小写）→ 实际文件路径
@@ -1383,7 +1442,6 @@ class CrispASRGui:
         self.translate_enabled_var = tk.BooleanVar(value=c["translate_enabled"])
         self.translate_mode_var = tk.StringVar(value=c["translate_mode"])
         self.local_translate_model = tk.StringVar(value=c["local_translate_model"])
-        self.local_translate_port = tk.IntVar(value=c["local_translate_port"])
         self.local_translate_gpu_layers = tk.IntVar(value=c["local_translate_gpu_layers"])
         self.remote_api_url = tk.StringVar(value=c["remote_api_url"])
         self.remote_api_key = tk.StringVar(value=c["remote_api_key"])
@@ -1398,6 +1456,10 @@ class CrispASRGui:
 
         # 实时翻译（两段式管线：流式 ASR → 固定 Hy-MT3-1.8B 翻译）
         self.live_asr_model_var = tk.StringVar()
+        self.live_mic_var = tk.StringVar(value=LIVE_MIC_DEFAULT)
+        self.live_mic_devices: list[str] = []   # ffmpeg dshow 枚举到的麦克风设备名
+        self._live_mic_saved = ""               # 配置中保存的设备名（空 = 默认麦克风）
+        self._live_mics_loaded = False          # 是否已自动枚举过麦克风
         self.live_lang_var = tk.StringVar(value="自动检测")
         self.live_target_lang_var = tk.StringVar(value="中文")
 
@@ -1571,30 +1633,41 @@ class CrispASRGui:
         self.exe_status_lbl = ttk.Label(frm_model, text="", foreground="#555")
         self.exe_status_lbl.grid(row=1, column=0, columnspan=4, sticky="w", **pad)
 
+        # ffmpeg：先自动在 PATH 中查找；PATH 找不到时在此手动选择
+        ttk.Label(frm_model, text="ffmpeg.exe:").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Entry(frm_model, textvariable=self.ffmpeg_path_var).grid(
+            row=2, column=1, columnspan=2, sticky="we", **pad)
+        ff_btns = ttk.Frame(frm_model)
+        ff_btns.grid(row=2, column=3, padx=(4, 0), sticky="w")
+        ttk.Button(ff_btns, text="导入...", command=self._browse_ffmpeg).pack(side="left")
+        ttk.Button(ff_btns, text="恢复自动", command=self._reset_ffmpeg).pack(side="left", padx=(4, 0))
+        self.ffmpeg_status_lbl = ttk.Label(frm_model, text="", foreground="#555")
+        self.ffmpeg_status_lbl.grid(row=3, column=0, columnspan=4, sticky="w", **pad)
+
         # ASR 模型 / 对齐器 / VAD / TTS 模型均可在线下载或导入外部文件
-        ttk.Label(frm_model, text="ASR 模型:").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Label(frm_model, text="ASR 模型:").grid(row=4, column=0, sticky="e", **pad)
         self.model_combo = ttk.Combobox(frm_model, textvariable=self.model_var,
                                         values=self.main_models, state="readonly", width=46)
-        self.model_combo.grid(row=2, column=1, columnspan=2, sticky="we", **pad)
+        self.model_combo.grid(row=4, column=1, columnspan=2, sticky="we", **pad)
         ttk.Button(frm_model, text="模型管理...", command=self._open_model_manager).grid(
-            row=2, column=3, padx=(4, 0), sticky="w")
+            row=4, column=3, padx=(4, 0), sticky="w")
         if self.main_models:
             self.model_var.set(self.main_models[0])
         self.model_combo.bind("<<ComboboxSelected>>", lambda e: self._refresh_model_status())
 
-        ttk.Label(frm_model, text="对齐器:").grid(row=3, column=0, sticky="e", **pad)
+        ttk.Label(frm_model, text="对齐器:").grid(row=5, column=0, sticky="e", **pad)
         self.aligner_combo = ttk.Combobox(frm_model, textvariable=self.aligner_var,
                                           values=self.aligner_models, state="readonly", width=40)
-        self.aligner_combo.grid(row=3, column=1, sticky="we", **pad)
+        self.aligner_combo.grid(row=5, column=1, sticky="we", **pad)
         if self.aligner_models:
             self.aligner_var.set(self.aligner_models[0])
         self.aligner_check = ttk.Checkbutton(frm_model, text="使用对齐器(生成字幕时间戳)",
                                              variable=self.use_aligner_var,
                                              command=self._refresh_model_status)
-        self.aligner_check.grid(row=3, column=2, columnspan=2, sticky="w", **pad)
+        self.aligner_check.grid(row=5, column=2, columnspan=2, sticky="w", **pad)
 
         self.status_lbl = ttk.Label(frm_model, text="", foreground="#555")
-        self.status_lbl.grid(row=4, column=0, columnspan=4, sticky="w", **pad)
+        self.status_lbl.grid(row=6, column=0, columnspan=4, sticky="w", **pad)
 
         # ---- 识别参数区 ----
         frm_opt = ttk.LabelFrame(parent, text="识别参数")
@@ -1757,22 +1830,18 @@ class CrispASRGui:
             self.local_translate_model, [("GGUF 模型", "*.gguf"), ("所有文件", "*.*")])).grid(
             row=0, column=2, padx=(4, 0))
 
-        ttk.Label(self.local_frame, text="端口:").grid(row=1, column=0, sticky="e", pady=2)
-        ttk.Spinbox(self.local_frame, from_=1024, to=65535, textvariable=self.local_translate_port,
-                    width=8).grid(row=1, column=1, sticky="w", pady=2)
-
-        ttk.Label(self.local_frame, text="GPU 层数:").grid(row=2, column=0, sticky="e", pady=2)
+        ttk.Label(self.local_frame, text="GPU 层数:").grid(row=1, column=0, sticky="e", pady=2)
         ttk.Spinbox(self.local_frame, from_=-1, to=999, textvariable=self.local_translate_gpu_layers,
-                    width=8).grid(row=2, column=1, sticky="w", pady=2)
+                    width=8).grid(row=1, column=1, sticky="w", pady=2)
         ttk.Label(self.local_frame, foreground="gray",
                   text="--chat-gpu-layers：-1 = 全部在 GPU，0 = 仅 CPU").grid(
-            row=2, column=2, sticky="w", padx=(6, 0), pady=2)
+            row=1, column=2, sticky="w", padx=(6, 0), pady=2)
 
         ttk.Label(self.local_frame, foreground="gray", justify="left", wraplength=760,
                   text="说明：用「字幕转写」页配置的 crispasr.exe 启动本地翻译服务"
                        "（--server --chat-model，OpenAI 兼容 /v1/chat/completions）；"
-                       "批量翻译时自动启动/复用，整批结束后自动关闭").grid(
-            row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+                       "端口自动分配空闲端口，批量翻译时自动启动/复用，整批结束后自动关闭").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         # 远程 LLM API
         self.remote_frame = ttk.LabelFrame(trans_frame, text="远程 LLM API", padding=6)
@@ -1866,19 +1935,29 @@ class CrispASRGui:
             row=0, column=2, padx=(4, 0), sticky="w")
         self.live_asr_combo.bind("<<ComboboxSelected>>", lambda e: self._refresh_live_status())
 
-        ttk.Label(frm_s1, text="识别语言:").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Label(frm_s1, text="麦克风:").grid(row=1, column=0, sticky="e", **pad)
+        self.live_mic_combo = ttk.Combobox(
+            frm_s1, textvariable=self.live_mic_var, state="readonly",
+            values=[LIVE_MIC_DEFAULT] + list(self.live_mic_devices), width=46)
+        self.live_mic_combo.grid(row=1, column=1, sticky="we", **pad)
+        ttk.Button(frm_s1, text="刷新设备", command=self._refresh_live_mics).grid(
+            row=1, column=2, padx=(4, 0), sticky="w")
+
+        ttk.Label(frm_s1, text="识别语言:").grid(row=2, column=0, sticky="e", **pad)
         self.live_lang_combo = ttk.Combobox(
             frm_s1, textvariable=self.live_lang_var, state="readonly", width=14,
             values=[label for label, _ in LANGUAGES])
-        self.live_lang_combo.grid(row=1, column=1, sticky="w", **pad)
+        self.live_lang_combo.grid(row=2, column=1, sticky="w", **pad)
         self.live_asr_status_lbl = ttk.Label(
             frm_s1, text="", foreground="#555", justify="left", wraplength=680)
-        self.live_asr_status_lbl.grid(row=2, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 2))
+        self.live_asr_status_lbl.grid(row=3, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 2))
         ttk.Label(
             frm_s1, foreground="gray", justify="left", wraplength=680,
             text="说明：实时识别固定开启 VAD 断句（说完一句即输出原文并送入翻译）；"
-                 "设备 / 线程数 / VAD 参数沿用「字幕转写」页设置").grid(
-            row=3, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
+                 "指定麦克风由 ffmpeg dshow 采集 16kHz 单声道 PCM 后喂给 crispasr --stream"
+                 "（ffmpeg 优先从 PATH 自动查找，找不到时在「字幕转写」页「程序与模型设置」中手动选择）；"
+                 "GPU 设备 / 线程数 / VAD 参数沿用「字幕转写」页设置").grid(
+            row=4, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
 
         # ---- 第 2 段：翻译（固定 Hy-MT3-1.8B） ----
         frm_s2 = ttk.LabelFrame(parent, text="第 2 段 · 实时翻译（翻译模型固定为 Hy-MT3-1.8B）")
@@ -2179,7 +2258,6 @@ class CrispASRGui:
         self.translate_enabled_var.set(bool(cfg.get("translate_enabled", True)))
         self.translate_mode_var.set(cfg.get("translate_mode", "local"))
         self.local_translate_model.set(cfg.get("local_translate_model", ""))
-        self.local_translate_port.set(int(cfg.get("local_translate_port", 8080)))
         self.local_translate_gpu_layers.set(int(cfg.get("local_translate_gpu_layers", -1)))
         self.remote_api_url.set(cfg.get("remote_api_url", ""))
         self.remote_api_key.set(cfg.get("remote_api_key", ""))
@@ -2200,6 +2278,8 @@ class CrispASRGui:
         # 实时翻译
         if cfg.get("live_asr_model"):
             self.live_asr_model_var.set(cfg["live_asr_model"])
+        self._live_mic_saved = str(cfg.get("live_mic_device", "") or "")
+        self.live_mic_var.set(self._live_mic_saved or LIVE_MIC_DEFAULT)
         live_code = cfg.get("live_source_lang") or cfg.get("lang") or "auto"
         for label, code in LANGUAGES:
             if code == live_code:
@@ -2217,6 +2297,7 @@ class CrispASRGui:
         self.clone_source_lang_var.set(cfg.get("clone_source_lang", "") or "自动")
         # 外部 crispasr.exe / 模型下载源 / 外部导入的模型
         self.exe_path_var.set(cfg.get("crispasr_exe_path", "") or "")
+        self.ffmpeg_path_var.set(cfg.get("ffmpeg_path", "") or "")
         self.hf_endpoint_var.set(cfg.get("hf_endpoint") or DEFAULT_HF_ENDPOINT)
         self.extra_models = []
         extra = cfg.get("extra_models")
@@ -2256,7 +2337,6 @@ class CrispASRGui:
             "translate_enabled": self.translate_enabled_var.get(),
             "translate_mode": self.translate_mode_var.get(),
             "local_translate_model": self.local_translate_model.get(),
-            "local_translate_port": _var_int(self.local_translate_port, 8080),
             "local_translate_gpu_layers": _var_int(self.local_translate_gpu_layers, -1),
             "remote_api_url": self.remote_api_url.get(),
             "remote_api_key": self.remote_api_key.get(),
@@ -2271,6 +2351,7 @@ class CrispASRGui:
             "translate_source_lang": ("" if self.translate_source_lang_var.get() == "跟随识别语言"
                                       else self.translate_source_lang_var.get()),
             "live_asr_model": self.live_asr_model_var.get(),
+            "live_mic_device": self._live_mic_device(),
             "live_source_lang": self._live_lang_code(),
             "live_target_lang": self.live_target_lang_var.get(),
             "clone_backend": self.clone_backend_var.get(),
@@ -2281,6 +2362,7 @@ class CrispASRGui:
             "clone_target_lang": self.clone_target_lang_var.get(),
             "clone_source_lang": self.clone_source_lang_var.get(),
             "crispasr_exe_path": self.exe_path_var.get().strip(),
+            "ffmpeg_path": self.ffmpeg_path_var.get().strip(),
             "extra_models": list(self.extra_models),
             "hf_endpoint": self.hf_endpoint_var.get().strip() or DEFAULT_HF_ENDPOINT,
         }
@@ -2395,6 +2477,55 @@ class CrispASRGui:
         self._save_config()
         self._log(f"已恢复默认程序: {EXE_PATH}")
 
+    # ---------------- ffmpeg 路径 ----------------
+    def _ffmpeg_path(self) -> str:
+        """当前生效的 ffmpeg.exe：优先 PATH 自动查找，找不到时用手动指定的路径；都没有返回空串"""
+        return resolve_ffmpeg(self.ffmpeg_path_var.get())
+
+    def _refresh_ffmpeg_status(self):
+        if not hasattr(self, "ffmpeg_status_lbl"):
+            return
+        manual = (self.ffmpeg_path_var.get() or "").strip()
+        path = resolve_ffmpeg(manual)
+        if not path:
+            self.ffmpeg_status_lbl.config(
+                text="● 未找到 ffmpeg：请将其加入 PATH，或点击「导入...」手动选择 ffmpeg.exe",
+                foreground="#c0392b")
+        elif shutil.which("ffmpeg"):
+            self.ffmpeg_status_lbl.config(
+                text=f"● 已在 PATH 中自动找到: {path}", foreground="green")
+        else:
+            self.ffmpeg_status_lbl.config(
+                text=f"● 已找到（手动指定）: {path}", foreground="green")
+
+    def _browse_ffmpeg(self):
+        """手动选择 ffmpeg.exe（PATH 中找不到 ffmpeg 时使用）"""
+        path = filedialog.askopenfilename(
+            title="选择 ffmpeg.exe",
+            filetypes=[("ffmpeg", "ffmpeg*.exe"), ("可执行文件", "*.exe"),
+                       ("所有文件", "*.*")])
+        if path:
+            self.ffmpeg_path_var.set(os.path.abspath(path))
+            self._save_config()
+            self._log(f"已选择 ffmpeg.exe: {path}")
+
+    def _reset_ffmpeg(self):
+        """清空手动路径，恢复自动从 PATH 查找"""
+        self.ffmpeg_path_var.set("")
+        self._save_config()
+        path = self._ffmpeg_path()
+        self._log(f"已恢复自动查找 ffmpeg（PATH）: {path or '未找到'}")
+
+    def _require_ffmpeg(self, purpose: str) -> bool:
+        """需要 ffmpeg 的操作启动前校验：PATH 自动找，没有时提示手动选择"""
+        if self._ffmpeg_path():
+            return True
+        messagebox.showerror(
+            "错误", f"未找到 ffmpeg，无法{purpose}。\n\n"
+                     "请将 ffmpeg 加入 PATH 自动识别，或在「字幕转写」页「程序与模型设置」中"
+                     "点击「导入...」手动选择 ffmpeg.exe")
+        return False
+
     def _rebuild_model_lists(self):
         """重新扫描 models 目录并合并外部导入的模型，刷新各下拉框（尽量保持原选择）"""
         lists = collect_model_lists(self.extra_models)
@@ -2453,13 +2584,34 @@ class CrispASRGui:
 
     # ---------------- 服务器检测 ----------------
     def _check_server(self):
-        api_key = ""
+        """检测翻译服务器：远程查 /models；本地检查配置与当前已启动的服务"""
         if self.translate_mode_var.get() == "local":
-            port = _var_int(self.local_translate_port, 8080)
-            url = f"http://127.0.0.1:{port}/v1"
-        else:
-            url = self.remote_api_url.get().rstrip("/")
-            api_key = self.remote_api_key.get().strip()
+            exe = self._exe_path()
+            if not os.path.isfile(exe):
+                self.server_status.config(text=f"● 未找到 crispasr.exe: {exe}", foreground="red")
+                return
+            model = self.local_translate_model.get().strip()
+            if not model or not os.path.isfile(model):
+                self.server_status.config(
+                    text=f"● 未找到翻译模型: {model or '（未设置）'}", foreground="red")
+                return
+            proc = self.translate_server_proc
+            if proc is not None and proc.poll() is None and self.translate_server_port:
+                url = f"http://127.0.0.1:{self.translate_server_port}/v1"
+                if check_server_running(url):
+                    self.server_status.config(
+                        text=f"● 本地翻译服务在线（端口 {self.translate_server_port}）",
+                        foreground="green")
+                else:
+                    self.server_status.config(
+                        text="● 本地翻译服务无响应", foreground="#c0392b")
+            else:
+                self.server_status.config(
+                    text="● 本地配置就绪（翻译时自动启动服务并分配空闲端口，无需设置端口）",
+                    foreground="green")
+            return
+        url = self.remote_api_url.get().rstrip("/")
+        api_key = self.remote_api_key.get().strip()
         if check_server_running(url, api_key):
             self.server_status.config(text="● 翻译服务器在线", foreground="green")
         else:
@@ -2524,6 +2676,9 @@ class CrispASRGui:
             self.run_btn.config(text="开始合成")
         elif idx == self.TAB_LIVE:
             self.run_btn.config(text="开始实时翻译")
+            if not self._live_mics_loaded:
+                self._live_mics_loaded = True
+                self._refresh_live_mics()
         elif idx == self.TAB_TRANS:
             self.run_btn.config(text="开始翻译")
         else:
@@ -2548,6 +2703,8 @@ class CrispASRGui:
             messagebox.showerror("错误", "请先选择 ASR 模型（可点击「模型管理」下载或导入模型）")
             return
         if has_media:
+            if not self._require_ffmpeg("预处理音频/视频"):
+                return
             # 外部导入的模型文件可能已被移动/删除，运行前先校验
             if not self._check_model_file(model, "ASR 模型"):
                 return
@@ -2805,6 +2962,45 @@ class CrispASRGui:
         self._rt_trans_count += 1
         self._rt_refresh_status()
 
+    def _live_mic_device(self) -> str:
+        """当前选中的麦克风设备名（选默认项时返回空串）"""
+        sel = self.live_mic_var.get().strip()
+        return "" if not sel or sel == LIVE_MIC_DEFAULT else sel
+
+    def _refresh_live_mics(self):
+        """后台枚举麦克风设备（ffmpeg dshow），完成后在主线程刷新下拉列表"""
+        if not hasattr(self, "live_mic_combo"):
+            return
+        ffmpeg = self._ffmpeg_path()
+        if not ffmpeg:
+            self._log("未找到 ffmpeg，无法枚举麦克风（请将 ffmpeg 加入 PATH，"
+                      "或在「字幕转写」页「程序与模型设置」中手动选择 ffmpeg.exe）")
+            return
+        self._log("正在检测麦克风设备...")
+
+        def _work():
+            devices = list_microphones(ffmpeg)
+
+            def _apply():
+                self.live_mic_devices = devices
+                values = [LIVE_MIC_DEFAULT] + list(devices)
+                cur = self.live_mic_var.get().strip()
+                # 已保存 / 当前选中的设备即使本次未检测到也保留在下拉中
+                for extra in (self._live_mic_saved, cur):
+                    if extra and extra != LIVE_MIC_DEFAULT and extra not in values:
+                        values.append(extra)
+                self.live_mic_combo["values"] = values
+                if self.live_mic_var.get().strip() not in values:
+                    self.live_mic_var.set(LIVE_MIC_DEFAULT)
+                if devices:
+                    self._log("检测到麦克风: " + "；".join(devices))
+                else:
+                    self._log("未检测到可用麦克风（仍可使用默认麦克风）")
+
+            self.ui_queue.put(_apply)
+
+        threading.Thread(target=_work, daemon=True).start()
+
     def _on_live_run(self):
         """「实时翻译」页：启动两段式实时管线（流式 ASR → 固定 Hy-MT3-1.8B 翻译）"""
         if self.running:
@@ -2833,6 +3029,16 @@ class CrispASRGui:
             messagebox.showwarning("提示", "请选择翻译语言（中文 / 英文 / 日文）")
             return
 
+        # 指定麦克风由 GUI 用 ffmpeg dshow 采集，未找到 ffmpeg 时无法采集
+        mic_device = self._live_mic_device()
+        ffmpeg_path = self._ffmpeg_path()
+        if mic_device and not ffmpeg_path:
+            messagebox.showerror(
+                "错误", "未找到 ffmpeg，无法从指定麦克风采集音频。\n\n"
+                         "请将 ffmpeg 加入 PATH，或在「字幕转写」页「程序与模型设置」中"
+                         "手动选择 ffmpeg.exe，或改用「默认麦克风（系统默认）」")
+            return
+
         # 实时识别固定开启 VAD 断句：说完一句才会产生 final 事件送入翻译
         vad_arg = "silero"
         if self.vad_models:
@@ -2852,6 +3058,8 @@ class CrispASRGui:
             "external_model": self._is_external_model(model_path),
             "source_lang_code": self._live_lang_code(),
             "source_lang_name": self._live_source_lang_name(),
+            "mic_device": mic_device,
+            "ffmpeg": ffmpeg_path,
             "target_lang": target_lang,
             "translate_model_path": trans_model,
             "gpu_layers": _var_int(self.local_translate_gpu_layers, -1),
@@ -2884,6 +3092,7 @@ class CrispASRGui:
         self.progress_var.set("实时监听中...")
         self._log("═══ 实时翻译：两段式管线（流式 ASR → Hy-MT3-1.8B）═══")
         self._log(f"第 1 段 ASR: {model}（后端 {cfg['backend']}，语言 {self.live_lang_var.get()}）")
+        self._log(f"麦克风: {mic_device or '系统默认'}")
         self._log(f"第 2 段 翻译: {trans_model} → {target_label}")
         threading.Thread(target=self._do_live_translate, args=(session, cfg),
                          daemon=True).start()
@@ -2892,6 +3101,7 @@ class CrispASRGui:
         """实时翻译工作线程：crispasr 麦克风流式 ASR → 队列 → Hy-MT3-1.8B 翻译"""
         asr_proc = None
         trans_proc = None
+        capture_proc = None
         trans_q = queue.Queue()
         trans_thread = None
         t_start = time.time()
@@ -2949,8 +3159,12 @@ class CrispASRGui:
             trans_thread = threading.Thread(target=translator_worker, daemon=True)
             trans_thread.start()
 
-            # ---- 第 1 段：crispasr 麦克风流式识别（JSON-Lines 事件） ----
-            cmd = [cfg["exe"], "--live", "--vad", "-vm", cfg["vad_model_arg"],
+            # ---- 第 1 段：crispasr 流式识别（JSON-Lines 事件） ----
+            # 默认麦克风：crispasr --live 自行采集；指定麦克风：crispasr --live 只能打开系统默认
+            # 麦克风，因此由 GUI 起 ffmpeg dshow 采集 16kHz/单声道 PCM，经 stdin 喂给 crispasr --stream
+            mic_device = cfg.get("mic_device", "")
+            cmd = [cfg["exe"], "--stream" if mic_device else "--live",
+                   "--vad", "-vm", cfg["vad_model_arg"],
                    "--stream-json", "--stream-realtime"]
             if cfg["backend"] != "whisper":
                 cmd += ["--backend", cfg["backend"]]
@@ -2980,13 +3194,64 @@ class CrispASRGui:
             elif dev.startswith("CPU"):
                 cmd += ["-ng"]
 
+            ffmpeg = cfg.get("ffmpeg", "") if mic_device else None
+            if mic_device and not ffmpeg:
+                raise RuntimeError(
+                    "未找到 ffmpeg，无法从指定麦克风采集音频（请将 ffmpeg 加入 PATH，"
+                    "或在「字幕转写」页「程序与模型设置」中手动选择 ffmpeg.exe）")
             self._log("命令: " + subprocess.list2cmdline(cmd))
             asr_proc = subprocess.Popen(
                 cmd, cwd=APP_DIR,
+                stdin=subprocess.PIPE if mic_device else None,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace",
                 bufsize=1, creationflags=subprocess.CREATE_NO_WINDOW)
             self.process = asr_proc
+
+            if mic_device:
+                # ffmpeg 采集指定麦克风（dshow）→ 16kHz/单声道/s16le PCM → crispasr stdin
+                cap_cmd = [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                    "-f", "dshow", "-i", f"audio={mic_device}",
+                    "-f", "s16le", "-ar", "16000", "-ac", "1", "-",
+                ]
+                self._log("采集命令: " + subprocess.list2cmdline(cap_cmd))
+                capture_proc = subprocess.Popen(
+                    cap_cmd, cwd=APP_DIR, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+                self.live_capture_proc = capture_proc
+
+                def drain_capture_stderr(cap):
+                    try:
+                        for line in iter(cap.stderr.readline, b""):
+                            line = line.decode("utf-8", errors="replace").rstrip()
+                            if line:
+                                self._log(f"[麦克风] {line}")
+                    except Exception:
+                        pass
+
+                def pump_capture(cap, asr):
+                    # 把 ffmpeg 输出的 PCM 原样转发到 crispasr stdin；采集结束则关闭 stdin 触发收尾
+                    try:
+                        while True:
+                            chunk = cap.stdout.read1(4096)
+                            if not chunk:
+                                break
+                            asr.stdin.buffer.write(chunk)
+                            asr.stdin.buffer.flush()
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            asr.stdin.close()
+                        except Exception:
+                            pass
+
+                threading.Thread(target=drain_capture_stderr, args=(capture_proc,),
+                                 daemon=True).start()
+                threading.Thread(target=pump_capture, args=(capture_proc, asr_proc),
+                                 daemon=True).start()
 
             # stderr 单独守护线程消费（过滤 VAD 模型加载刷屏），防止管道写满阻塞
             def drain_stderr(proc):
@@ -3049,12 +3314,32 @@ class CrispASRGui:
                 self._log("⏹ 实时翻译已停止")
             else:
                 self._log(f"实时识别进程已退出（退出码 {rc}）")
+            if (capture_proc is not None and capture_proc.poll() is not None
+                    and not self.stop_flag):
+                self._log(f"麦克风采集进程已退出（退出码 {capture_proc.returncode}）")
         except Exception as e:
             self._log(f"❌ 实时翻译出错: {e}")
             import traceback
             self._log(traceback.format_exc())
         finally:
             trans_q.put(None)
+            if capture_proc is not None:
+                if capture_proc.poll() is None:
+                    try:
+                        capture_proc.terminate()
+                        try:
+                            capture_proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            capture_proc.kill()
+                    except Exception:
+                        pass
+                for _pipe in (capture_proc.stdout, capture_proc.stderr):
+                    try:
+                        _pipe.close()
+                    except Exception:
+                        pass
+                if self.live_capture_proc is capture_proc:
+                    self.live_capture_proc = None
             if asr_proc is not None and asr_proc.poll() is None:
                 try:
                     asr_proc.terminate()
@@ -3062,6 +3347,11 @@ class CrispASRGui:
                         asr_proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         asr_proc.kill()
+                except Exception:
+                    pass
+            if asr_proc is not None and asr_proc.stdin is not None:
+                try:
+                    asr_proc.stdin.close()
                 except Exception:
                     pass
             if self.process is asr_proc:
@@ -3109,6 +3399,8 @@ class CrispASRGui:
             return
         if not os.path.isfile(voice):
             messagebox.showerror("错误", f"参考音频文件不存在：\n{voice}")
+            return
+        if not self._require_ffmpeg("预处理参考音频"):
             return
         text = self.clone_text.get("1.0", "end").strip()
         if not text:
@@ -3324,13 +3616,13 @@ class CrispASRGui:
 
         is_local = self.translate_mode_var.get() == "local"
         if is_local:
-            base_url = f"http://127.0.0.1:{_var_int(self.local_translate_port, 8080)}/v1"
             model_name = "local"
             api_key = "not-needed"
             # 批量翻译时复用同一个 crispasr 翻译服务进程，避免每个文件都重新加载模型；
             # 进程由调用方（_do_process / _do_translate）在整批任务结束后统一停止
             if not self._ensure_translate_server():
                 return
+            base_url = f"http://127.0.0.1:{self.translate_server_port}/v1"
         else:
             base_url = self.remote_api_url.get().rstrip("/")
             model_name = self.remote_model_name.get().strip()
@@ -3549,7 +3841,7 @@ class CrispASRGui:
 
     def _probe_audio_stream(self, path: str) -> tuple[float, float] | None:
         """用 ffprobe 读音频流的 (采样率, 容器时间戳时长)。失败返回 None。"""
-        ffprobe = shutil.which("ffprobe")
+        ffprobe = resolve_ffprobe(self.ffmpeg_path_var.get())
         if not ffprobe:
             return None
         try:
@@ -3639,9 +3931,10 @@ class CrispASRGui:
 
         返回临时 wav 路径（记入 self.tmp_files 以便统一清理），失败返回 None。
         """
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = self._ffmpeg_path()
         if not ffmpeg:
-            self._log("❌ 未找到 ffmpeg，无法预处理音频（请将 ffmpeg 加入 PATH）")
+            self._log("❌ 未找到 ffmpeg，无法预处理音频（请将 ffmpeg 加入 PATH，"
+                      "或在「字幕转写」页「程序与模型设置」中手动选择 ffmpeg.exe）")
             return None
         fd, tmp = tempfile.mkstemp(suffix=".wav", prefix="crispasr_")
         os.close(fd)
@@ -3705,29 +3998,35 @@ class CrispASRGui:
         if self.translate_server_proc is not None:
             stop_translate_server(self.translate_server_proc, self._log)
             self.translate_server_proc = None
+        self.translate_server_port = 0
 
     def _ensure_translate_server(self) -> bool:
-        """确保本地 crispasr 翻译服务已启动（批量翻译时复用同一进程）"""
+        """确保本地 crispasr 翻译服务已启动（批量翻译时复用同一进程，端口自动分配）"""
         if self.translate_server_proc is not None and self.translate_server_proc.poll() is None:
             return True
-        self._log("正在启动本地 crispasr 翻译服务...")
+        port = find_free_port()
+        self._log(f"正在启动本地 crispasr 翻译服务（自动分配端口 {port}）...")
         try:
             self.translate_server_proc = start_crispasr_chat_server(
                 self._exe_path(),
                 self.local_translate_model.get().strip(),
-                _var_int(self.local_translate_port, 8080),
+                port,
                 gpu_layers=_var_int(self.local_translate_gpu_layers, -1),
                 on_log=self._log)
+            self.translate_server_port = port
             return True
         except Exception as e:
             self._log(f"启动 crispasr 翻译服务失败: {e}")
             self.translate_server_proc = None
+            self.translate_server_port = 0
             return False
 
     def _on_cancel(self):
         self.stop_flag = True
         if self.process and self.process.poll() is None:
             self.process.terminate()
+        if self.live_capture_proc is not None and self.live_capture_proc.poll() is None:
+            self.live_capture_proc.terminate()
         if self.running and self.notebook.index("current") == self.TAB_LIVE:
             self._rt_state = "正在停止…"
             self._rt_state_color = "#b8860b"
@@ -3753,6 +4052,13 @@ class CrispASRGui:
             self._on_cancel()
         self._save_config()
         self._stop_translate_server()
+        if self.live_capture_proc is not None:
+            if self.live_capture_proc.poll() is None:
+                try:
+                    self.live_capture_proc.terminate()
+                except Exception:
+                    pass
+            self.live_capture_proc = None
         if self.live_translate_proc is not None:
             stop_translate_server(self.live_translate_proc, None)
             self.live_translate_proc = None
