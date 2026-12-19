@@ -9,7 +9,7 @@ crispasr（本地 GGUF 语音识别 / TTS 引擎）的图形界面（Python + tk
 - **批量处理**：一次添加整个目录，支持音频与视频；视频/非常规格式自动用 ffmpeg 归一化为 16kHz/单声道/16-bit WAV 后整段识别
 - **多语言**：中/英/日/韩/法/德/西/葡/意/俄/荷/阿/印地/粤语 + 自动检测
 - **模型管理**：32 项模型在线下载（ASR / CTC 对齐器 / VAD / TTS / tokenizer），支持断点续传、Hugging Face 镜像切换、导入外部 `.gguf`
-- **大模型翻译**：本地 llama.cpp-server 或远程 OpenAI 兼容 API；上下文感知批量翻译、提示词完全可自定义
+- **大模型翻译**：本地 crispasr 翻译服务（`crispasr --server --chat-model`）或远程 OpenAI 兼容 API；上下文感知批量翻译、提示词完全可自定义
 - **实时翻译**：两段式管线——麦克风流式 ASR 识别（模型可选）→ 固定 Hy-MT3-1.8B 逐句翻译，翻译语言可选中文/英文/日文，预览区左原文右译文实时刷新
 - **抗幻觉参数**：VAD 阈值/最短语音/最长语音段、单条字数上限、跨块去重、纯标点字幕清理、禁用温度回退、非语音 token 抑制
 - **声音克隆**：Qwen3-TTS 参考音频合成，参考音频自动归一化（修复 24-bit/48kHz/立体声导致的 bake voice 失败）
@@ -23,7 +23,7 @@ crispasr（本地 GGUF 语音识别 / TTS 引擎）的图形界面（Python + tk
 | Python | 3.8+ 且带 tkinter（官方安装包勾选 *tcl/tk and IDLE*），本项目在 3.10 上验证 |
 | crispasr | `crispasr.exe`，随官方发布包（如 `crispasr-windows-x86_64-vulkan.zip`）发布 |
 | ffmpeg | 在 `PATH` 中，或与 `crispasr.exe` 同目录 |
-| 翻译功能（可选） | `llama-server.exe`（llama.cpp 的 Vulkan 构建）+ 翻译模型 GGUF；或一个 OpenAI 兼容 API 端点 |
+| 翻译功能（可选） | 翻译模型 GGUF（如 Hy-MT3-1.8B，由 `crispasr --server --chat-model` 加载）；或一个 OpenAI 兼容 API 端点 |
 
 不需要 `pip install` 任何东西，只用标准库。
 
@@ -77,9 +77,10 @@ CrispASR-GUI/
 
 独立选项卡，批量添加 SRT 后点「开始翻译」。两种引擎：
 
-- **本地 llama.cpp-server**：填 `llama-server.exe` 路径、翻译模型、端口（默认 8080）、GPU 层数（显存足够就填 99）。
-  程序自动启动/复用/关闭服务，整批文件复用同一个进程，不会反复加载模型。
-  可选 **MTP 投机解码**（需 llama.cpp ≥ b8266 与对应 MTP 草稿模型）。
+- **本地 crispasr**：填翻译模型 GGUF（默认自动选用 `models` 目录中的 Hy-MT3-1.8B）、端口（默认 8080）、
+  GPU 层数（`--chat-gpu-layers`：`-1` 全部在 GPU，`0` 仅 CPU）。
+  程序用当前配置的 `crispasr.exe` 自动启动/复用/关闭翻译服务（`crispasr --server --chat-model`），
+  整批文件复用同一个进程，不会反复加载模型。
 - **远程 API**：Base URL **必须带 `/v1` 后缀**（如 `https://api.openai.com/v1`），填 API Key 与模型名称。
 
 翻译行为：
@@ -93,7 +94,7 @@ CrispASR-GUI/
 ### 3. 实时翻译
 
 两段式管线：**第 1 段** crispasr 从默认麦克风流式识别（`--live --vad --stream-json --stream-realtime`），
-说完一句自动按静音断句输出定稿原文；**第 2 段** 把每句原文送进本地 llama.cpp-server 上的翻译模型逐句翻译。
+说完一句自动按静音断句输出定稿原文；**第 2 段** 用本地 crispasr 翻译服务（`--server --chat-model`）上的翻译模型逐句翻译。
 
 - **第 1 段 · ASR 模型可选**：下拉列表与「字幕转写」页共用同一批 ASR 模型；识别语言可选（选「自动检测」时不向翻译模型传源语言）
 - **第 2 段 · 翻译模型固定为 Hy-MT3-1.8B**：自动在 `models` 目录（其次外部导入模型）查找 `Hy-MT3-1.8B*.gguf`，不可改选；
@@ -102,7 +103,7 @@ CrispASR-GUI/
 - **实时预览**：左栏原文（正在识别的当前句以灰色 partial 显示，定稿后变黑），右栏译文（先占位「翻译中…」，完成后回填，失败标红「翻译失败」）；
   纯标点结果与连续重复的句子会被丢弃
 - 识别固定开启 VAD 断句（说完一句才产生定稿并送去翻译）；设备 / 线程数 / VAD 参数沿用「字幕转写」页设置，
-  llama.cpp-server 路径与 GPU 层数沿用「字幕翻译」页设置；翻译服务自动选用空闲端口，不会与字幕翻译页的端口冲突
+  GPU 层数沿用「字幕翻译」页设置；翻译服务自动选用空闲端口，不会与字幕翻译页的端口冲突
 - 点「停止」自动结束识别进程并关闭翻译服务；「清空预览」清空左右两栏（运行中不可用）
 
 ### 4. 声音克隆
@@ -142,7 +143,7 @@ CrispASR-GUI/
 | 下载中途断开 | 已下部分保存为 `models/*.part`，重新点「下载所选」自动续传 |
 | 输出目录含中文导致 `cannot write SRT` | 程序已自动改为「写英文临时目录 → 复制回目标位置」，无需干预 |
 | 远程翻译报 404 | Base URL 缺少 `/v1` 后缀 |
-| 本地翻译服务起不来 | 核对 `llama-server.exe` 路径与端口占用，点「检测翻译服务器」确认 |
+| 本地翻译服务起不来 | 核对「字幕转写」页的 `crispasr.exe`、翻译模型 GGUF 路径与端口占用，点「检测翻译服务器」确认 |
 | 界面滚动条不动 | 内容区已支持滚轮；窗口过小时先最大化 |
 
 ## 说明

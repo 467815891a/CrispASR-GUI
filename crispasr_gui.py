@@ -6,7 +6,7 @@ crispasr 图形界面 (tkinter)
 - 批量处理媒体文件（音频/视频），统一用 ffmpeg 预处理为 16kHz/单声道/16-bit WAV 再识别（不分割，直接整段识别）
 - 声音克隆参考音频同样自动用 ffmpeg 归一化为标准 WAV（修复 24-bit/48k/立体声导致 bake voice 失败）
 - 「字幕转写」可选：识别完成后自动翻译字幕（生成 .zh.srt）
-- 「字幕翻译」选项卡：批量添加 SRT 字幕，用大模型翻译（本地 llama.cpp-server / 远程 API，OpenAI 兼容）
+- 「字幕翻译」选项卡：批量添加 SRT 字幕，用大模型翻译（本地 crispasr 翻译服务 / 远程 API，OpenAI 兼容）
 - 「实时翻译」选项卡：两段式实时管线（crispasr 麦克风流式 ASR → 固定 Hy-MT3-1.8B 翻译），双栏实时预览原文与译文
 - 字幕转写的任务列表也支持 .srt 字幕文件：按「仅翻译」处理（不识别），直接生成 .zh.srt
 """
@@ -94,9 +94,9 @@ LIVE_TRANSLATE_TARGETS = [
     ("英文", "English"),
     ("日文", "日本語"),
 ]
-# 实时翻译固定使用的本地翻译模型（按文件名匹配，不允许改选）
-LIVE_TRANSLATE_MODEL_KEY = "hy-mt3-1.8b"
-LIVE_TRANSLATE_MODEL_LABEL = "Hy-MT3-1.8B"
+# 本地翻译默认 / 实时翻译固定使用的翻译模型（按文件名匹配）
+TRANSLATE_MODEL_KEY = "hy-mt3-1.8b"
+TRANSLATE_MODEL_LABEL = "Hy-MT3-1.8B"
 # 实时翻译随每句携带的上文句数（原文/译文各 N 句作为背景信息）
 LIVE_TRANSLATE_CONTEXT = 3
 
@@ -129,13 +129,9 @@ DEFAULT_CONFIG = {
     "asr_split_on_punct": False,    # -sp：按句末标点切分子幕
     "translate_enabled": True,
     "translate_mode": "local",           # local | remote
-    "llamacpp_server_path": "E:/llama-bin-win-vulkan-x64/llama-server.exe",
-    "llamacpp_model_path": "E:/Models/Hy-MT3-7B-Q8_0.gguf",
-    "llamacpp_port": 8080,
-    "llamacpp_ngl": 99,
-    "llamacpp_mtp_enabled": False,
-    "llamacpp_mtp_model_path": "",
-    "llamacpp_spec_draft_n_max": 5,
+    "local_translate_model": "",         # 本地翻译模型 GGUF（空 = 自动选用 models 中的 Hy-MT3）
+    "local_translate_port": 8080,        # 本地 crispasr 翻译服务端口
+    "local_translate_gpu_layers": -1,    # --chat-gpu-layers：-1 全部放 GPU，0 仅 CPU
     "remote_api_url": "https://api.openai.com/v1",
     "remote_api_key": "",
     "remote_model_name": "gpt-4o-mini",
@@ -146,7 +142,6 @@ DEFAULT_CONFIG = {
     "translate_delay": 0.2,
     "translate_prompt": "",              # 留空 = 使用内置默认提示词
     "translate_source_lang": "",         # 留空 = 跟随识别语言（auto 时不指定）
-    "translate_enable_thinking": False,  # Hy-MT3 无思考模式；换用带思考模型时可开
     # 实时翻译（两段式管线：流式 ASR → 固定 Hy-MT3-1.8B 翻译）
     "live_asr_model": "",
     "live_source_lang": "auto",
@@ -382,10 +377,10 @@ def collect_model_lists(extra_paths=None):
     return groups
 
 
-def find_live_translate_model(extra_paths=None) -> str:
-    """查找实时翻译固定使用的 Hy-MT3-1.8B 模型（models 目录优先，其次外部导入）"""
+def find_translate_model(extra_paths=None) -> str:
+    """查找 Hy-MT3-1.8B 翻译模型（实时翻译固定模型 / 本地翻译默认模型；models 目录优先，其次外部导入）"""
     def _match(fn):
-        return fn.lower().endswith(".gguf") and LIVE_TRANSLATE_MODEL_KEY in fn.lower()
+        return fn.lower().endswith(".gguf") and TRANSLATE_MODEL_KEY in fn.lower()
 
     if os.path.isdir(MODELS_DIR):
         for fn in sorted(os.listdir(MODELS_DIR)):
@@ -400,7 +395,7 @@ def find_live_translate_model(extra_paths=None) -> str:
 
 
 def find_free_port() -> int:
-    """向系统申请一个空闲的本地 TCP 端口（实时翻译的 llama.cpp-server 使用）"""
+    """向系统申请一个空闲的本地 TCP 端口（实时翻译的本地 crispasr 翻译服务使用）"""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
@@ -602,7 +597,9 @@ def download_file(url: str, dest: str, on_progress=None, check_stop=None,
 
 
 # ---------------------------------------------------------------------------
-# llama.cpp 翻译（OpenAI 兼容 API，纯标准库实现，无第三方依赖）
+# 大模型翻译（OpenAI 兼容 API，纯标准库实现，无第三方依赖）
+# 本地引擎由 crispasr 自身提供：crispasr --server --chat-model <GGUF>
+# 在本地起一个 OpenAI 兼容服务（POST /v1/chat/completions）
 # ---------------------------------------------------------------------------
 def _auth_headers(api_key: str) -> dict:
     """远程 API 鉴权头；api_key 为空或本地占位值时不发送 Authorization"""
@@ -622,28 +619,34 @@ def check_server_running(base_url: str, api_key: str = "") -> bool:
         return False
 
 
-def start_llamacpp_server(server_path: str, model_path: str, port: int,
-                          ngl: int = 99, mtp_enabled: bool = False,
-                          mtp_model_path: str = "", spec_draft_n_max: int = 5,
-                          on_log=None) -> subprocess.Popen:
-    """启动本地 llama.cpp-server 进程（参数照搬 moss_transcribe/app.py）"""
+def _http_ok(url: str, timeout: float = 2.0) -> bool:
+    """GET 请求是否返回 200（用于探测 crispasr 服务 /health 就绪状态）"""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def start_crispasr_chat_server(exe_path: str, model_path: str, port: int,
+                               gpu_layers: int = -1, ctx: int = 4096,
+                               on_log=None) -> subprocess.Popen:
+    """启动本地 crispasr HTTP 服务承载翻译模型（--server --chat-model）。
+
+    服务提供 OpenAI 兼容的 POST /v1/chat/completions；GET /health 返回 200 且
+    最小 chat 请求成功后才视为就绪（chat 模型加载失败时 /health 仍为 200，
+    仅 chat 接口返回 500）。"""
     cmd = [
-        server_path,
-        "-m", model_path,
+        exe_path,
+        "--server",
+        "--chat-model", model_path,
         "--port", str(port),
         "--host", "127.0.0.1",
-        "-ngl", str(ngl),
-        # 新版 llama.cpp 已移除 --no-mmap，等价参数为 --load-mode none
-        "--load-mode", "none",
-        "--ctx-size", "2048",
-        "--batch-size", "128",
-        "--ubatch-size", "64",
+        "--chat-gpu-layers", str(gpu_layers),
+        "--chat-ctx", str(ctx),
     ]
-    if mtp_enabled and mtp_model_path:
-        cmd += ["--spec-type", "draft-mtp", "-md", mtp_model_path,
-                "--spec-draft-n-max", str(spec_draft_n_max), "-fit", "off"]
     if on_log:
-        on_log(f"启动 llama.cpp-server: {' '.join(cmd)}")
+        on_log(f"启动 crispasr 翻译服务: {' '.join(cmd)}")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             creationflags=subprocess.CREATE_NO_WINDOW)
 
@@ -657,26 +660,49 @@ def start_llamacpp_server(server_path: str, model_path: str, port: int,
                     continue
                 if time.time() - start_time < 15:
                     if logger:
-                        logger(f"[llama.cpp] {line}")
+                        logger(f"[crispasr-server] {line}")
         except Exception:
             pass
 
     threading.Thread(target=_drain_output, args=(proc, on_log), daemon=True).start()
 
-    base_url = f"http://127.0.0.1:{port}/v1"
-    # 模型 8GB+ 且 --load-mode none 需要整份读入内存，给足启动等待时间
-    for _ in range(180):
-        time.sleep(1)
+    health_url = f"http://127.0.0.1:{port}/health"
+    chat_url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    probe_payload = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "temperature": 0.0,
+    }
+    deadline = time.time() + 180.0
+    while time.time() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"llama.cpp-server 启动失败，退出码: {proc.returncode}")
-        if check_server_running(base_url):
-            if on_log:
-                on_log(f"llama.cpp-server 已就绪 (端口 {port})")
-            return proc
-    raise TimeoutError("llama.cpp-server 启动超时（180秒）")
+            raise RuntimeError(f"crispasr 翻译服务启动失败，退出码: {proc.returncode}")
+        if _http_ok(health_url):
+            # crispasr 即使 --chat-model 加载失败也会正常启动 HTTP 服务（/health 仍为 200，
+            # 仅在调用 chat 接口时返回 500），因此就绪后再发一个最小 chat 请求确认模型可用
+            try:
+                _http_post_json(chat_url, probe_payload, timeout=60.0)
+                if on_log:
+                    on_log(f"crispasr 翻译服务已就绪 (端口 {port})")
+                return proc
+            except urllib.error.HTTPError as e:
+                if e.code != 503:  # 503 = 仍在校验/加载，继续等待
+                    detail = ""
+                    try:
+                        detail = e.read().decode("utf-8", errors="replace").strip()[:200]
+                    except Exception:
+                        pass
+                    stop_translate_server(proc, on_log)
+                    raise RuntimeError(f"crispasr 翻译模型加载失败（HTTP {e.code}）: {model_path}"
+                                       + (f"\n{detail}" if detail else ""))
+            except Exception:
+                pass  # 连接异常等瞬时错误，下一轮重试
+        time.sleep(0.3)
+    stop_translate_server(proc)
+    raise TimeoutError("crispasr 翻译服务启动超时（180秒）")
 
 
-def stop_llamacpp_server(proc: subprocess.Popen, on_log=None):
+def stop_translate_server(proc: subprocess.Popen, on_log=None):
     if proc is None or proc.poll() is not None:
         return
     try:
@@ -687,10 +713,10 @@ def stop_llamacpp_server(proc: subprocess.Popen, on_log=None):
             proc.kill()
             proc.wait(timeout=3)
         if on_log:
-            on_log("llama.cpp-server 已停止")
+            on_log("crispasr 翻译服务已停止")
     except Exception as e:
         if on_log:
-            on_log(f"停止 llama.cpp-server 时出错: {e}")
+            on_log(f"停止 crispasr 翻译服务时出错: {e}")
 
 
 def _http_post_json(url: str, payload: dict, timeout: float = 300.0,
@@ -787,7 +813,7 @@ def translate_text(text: str, base_url: str, model: str, api_key: str = "not-nee
                    background_text: str = "", target_lang: str = "简体中文",
                    max_retries: int = 3, prompt_template: str = "",
                    source_lang: str = "", sampling: dict = None,
-                   enable_thinking: bool = False, on_log=None) -> str:
+                   on_log=None) -> str:
     """调用 OpenAI 兼容 /v1/chat/completions 翻译单段文本
 
     api_key 非空且非 "not-needed" 时以 Authorization: Bearer 发送；
@@ -801,9 +827,6 @@ def translate_text(text: str, base_url: str, model: str, api_key: str = "not-nee
         "stream": False,
     }
     payload.update(params)
-    if enable_thinking:
-        # Hy-MT3 没有思考模式；仅当换用支持思考的模型时才需要（仅本地 llama.cpp）
-        payload["chat_template_kwargs"] = {"enable_thinking": True}
 
     headers = _auth_headers(api_key)
     last_err = None        # None = 最后一次尝试是「模型返回空内容」而非请求异常
@@ -1184,7 +1207,6 @@ def translate_subtitles(subtitles, model: str, base_url: str, api_key: str,
                         delay: float, on_progress=None, on_log=None,
                         check_stop=None, prompt_template: str = "",
                         source_lang: str = "", sampling: dict = None,
-                        enable_thinking: bool = False,
                         context_use_translated: bool = True):
     """批量翻译字幕（上下文感知 + 批次 + 冷却）
 
@@ -1242,7 +1264,6 @@ def translate_subtitles(subtitles, model: str, base_url: str, api_key: str,
                                                  prompt_template=prompt_template,
                                                  source_lang=source_lang,
                                                  sampling=sampling,
-                                                 enable_thinking=enable_thinking,
                                                  on_log=on_log)
             except Exception as e:
                 failed.append(idx)
@@ -1288,8 +1309,8 @@ class CrispASRGui:
         self.vad_models = scan_vad_models()
 
         self.process: subprocess.Popen | None = None       # crispasr 进程
-        self.llamacpp_proc: subprocess.Popen | None = None  # llama-server 进程
-        self.live_llamacpp_proc: subprocess.Popen | None = None  # 实时翻译专用 llama-server
+        self.translate_server_proc: subprocess.Popen | None = None  # 本地字幕翻译服务（crispasr --server）
+        self.live_translate_proc: subprocess.Popen | None = None  # 实时翻译专用 crispasr 翻译服务
         self.running = False
         self.stop_flag = False
         self.log_queue = queue.Queue()
@@ -1310,11 +1331,13 @@ class CrispASRGui:
         self._build_ui()
         self._load_config()
         self._rebuild_model_lists()      # 合并外部导入的模型，刷新各下拉框
+        if not self.local_translate_model.get().strip():
+            # 未配置本地翻译模型时，默认选用 models 目录中的 Hy-MT3-1.8B
+            self.local_translate_model.set(find_translate_model(self.extra_models))
         self._refresh_exe_status()
         self._refresh_model_status()
         self._on_vad_toggle()
         self._on_translate_mode_change()
-        self._on_mtp_toggle()
         self._sync_clone_model()
         self.root.after(100, self._poll_queues)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1359,13 +1382,9 @@ class CrispASRGui:
 
         self.translate_enabled_var = tk.BooleanVar(value=c["translate_enabled"])
         self.translate_mode_var = tk.StringVar(value=c["translate_mode"])
-        self.llamacpp_server_path = tk.StringVar(value=c["llamacpp_server_path"])
-        self.llamacpp_model_path = tk.StringVar(value=c["llamacpp_model_path"])
-        self.llamacpp_port = tk.IntVar(value=c["llamacpp_port"])
-        self.llamacpp_ngl = tk.IntVar(value=c["llamacpp_ngl"])
-        self.llamacpp_mtp_enabled = tk.BooleanVar(value=c["llamacpp_mtp_enabled"])
-        self.llamacpp_mtp_model_path = tk.StringVar(value=c["llamacpp_mtp_model_path"])
-        self.llamacpp_spec_draft_n_max = tk.IntVar(value=c["llamacpp_spec_draft_n_max"])
+        self.local_translate_model = tk.StringVar(value=c["local_translate_model"])
+        self.local_translate_port = tk.IntVar(value=c["local_translate_port"])
+        self.local_translate_gpu_layers = tk.IntVar(value=c["local_translate_gpu_layers"])
         self.remote_api_url = tk.StringVar(value=c["remote_api_url"])
         self.remote_api_key = tk.StringVar(value=c["remote_api_key"])
         self.remote_model_name = tk.StringVar(value=c["remote_model_name"])
@@ -1374,7 +1393,6 @@ class CrispASRGui:
         self.translate_batch_size = tk.IntVar(value=c["translate_batch_size"])
         self.translate_delay = tk.DoubleVar(value=c["translate_delay"])
         self.context_use_translated = tk.BooleanVar(value=c.get("context_use_translated", True))
-        self.translate_enable_thinking = tk.BooleanVar(value=c.get("translate_enable_thinking", False))
         self.translate_source_lang_var = tk.StringVar(
             value=c.get("translate_source_lang", "") or "跟随识别语言")
 
@@ -1721,59 +1739,40 @@ class CrispASRGui:
         mode_row = ttk.Frame(trans_frame)
         mode_row.grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
         ttk.Label(mode_row, text="翻译引擎:").pack(side="left")
-        ttk.Radiobutton(mode_row, text="本地 llama.cpp", variable=self.translate_mode_var,
+        ttk.Radiobutton(mode_row, text="本地 crispasr", variable=self.translate_mode_var,
                         value="local", command=self._on_translate_mode_change).pack(
             side="left", padx=(8, 16))
         ttk.Radiobutton(mode_row, text="远程 LLM API", variable=self.translate_mode_var,
                         value="remote", command=self._on_translate_mode_change).pack(side="left")
 
-        # 本地 llama.cpp
-        self.local_frame = ttk.LabelFrame(trans_frame, text="本地 llama.cpp-server", padding=6)
+        # 本地 crispasr 翻译服务
+        self.local_frame = ttk.LabelFrame(
+            trans_frame, text="本地 crispasr 翻译服务（crispasr --server --chat-model）", padding=6)
         self.local_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 4))
 
-        ttk.Label(self.local_frame, text="server 路径:").grid(row=0, column=0, sticky="e", pady=2)
-        ttk.Entry(self.local_frame, textvariable=self.llamacpp_server_path, width=46).grid(
+        ttk.Label(self.local_frame, text="翻译模型路径:").grid(row=0, column=0, sticky="e", pady=2)
+        ttk.Entry(self.local_frame, textvariable=self.local_translate_model, width=46).grid(
             row=0, column=1, sticky="w", pady=2)
         ttk.Button(self.local_frame, text="浏览", command=lambda: self._browse_file_var(
-            self.llamacpp_server_path, [("可执行文件", "*.exe"), ("所有文件", "*.*")])).grid(
+            self.local_translate_model, [("GGUF 模型", "*.gguf"), ("所有文件", "*.*")])).grid(
             row=0, column=2, padx=(4, 0))
 
-        ttk.Label(self.local_frame, text="翻译模型路径:").grid(row=1, column=0, sticky="e", pady=2)
-        ttk.Entry(self.local_frame, textvariable=self.llamacpp_model_path, width=46).grid(
-            row=1, column=1, sticky="w", pady=2)
-        ttk.Button(self.local_frame, text="浏览", command=lambda: self._browse_file_var(
-            self.llamacpp_model_path, [("GGUF 模型", "*.gguf"), ("所有文件", "*.*")])).grid(
-            row=1, column=2, padx=(4, 0))
+        ttk.Label(self.local_frame, text="端口:").grid(row=1, column=0, sticky="e", pady=2)
+        ttk.Spinbox(self.local_frame, from_=1024, to=65535, textvariable=self.local_translate_port,
+                    width=8).grid(row=1, column=1, sticky="w", pady=2)
 
-        ttk.Label(self.local_frame, text="端口:").grid(row=2, column=0, sticky="e", pady=2)
-        ttk.Spinbox(self.local_frame, from_=1024, to=65535, textvariable=self.llamacpp_port,
+        ttk.Label(self.local_frame, text="GPU 层数:").grid(row=2, column=0, sticky="e", pady=2)
+        ttk.Spinbox(self.local_frame, from_=-1, to=999, textvariable=self.local_translate_gpu_layers,
                     width=8).grid(row=2, column=1, sticky="w", pady=2)
+        ttk.Label(self.local_frame, foreground="gray",
+                  text="--chat-gpu-layers：-1 = 全部在 GPU，0 = 仅 CPU").grid(
+            row=2, column=2, sticky="w", padx=(6, 0), pady=2)
 
-        ttk.Label(self.local_frame, text="GPU 层数 (-ngl):").grid(row=3, column=0, sticky="e", pady=2)
-        ttk.Spinbox(self.local_frame, from_=0, to=999, textvariable=self.llamacpp_ngl,
-                    width=8).grid(row=3, column=1, sticky="w", pady=2)
-
-        ttk.Separator(self.local_frame, orient="horizontal").grid(
-            row=4, column=0, columnspan=3, sticky="ew", pady=4)
-        ttk.Checkbutton(self.local_frame, text="启用 MTP 投机解码 (--spec-type draft-mtp)",
-                        variable=self.llamacpp_mtp_enabled,
-                        command=self._on_mtp_toggle).grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=2)
-
-        self.mtp_model_label = ttk.Label(self.local_frame, text="MTP 模型路径:")
-        self.mtp_model_label.grid(row=6, column=0, sticky="e", pady=2)
-        self.mtp_model_entry = ttk.Entry(self.local_frame,
-                                         textvariable=self.llamacpp_mtp_model_path, width=46)
-        self.mtp_model_entry.grid(row=6, column=1, sticky="w", pady=2)
-        self.mtp_model_btn = ttk.Button(self.local_frame, text="浏览", command=lambda: self._browse_file_var(
-            self.llamacpp_mtp_model_path, [("GGUF 模型", "*.gguf"), ("所有文件", "*.*")]))
-        self.mtp_model_btn.grid(row=6, column=2, padx=(4, 0))
-
-        self.mtp_nmax_label = ttk.Label(self.local_frame, text="spec-draft-n-max:")
-        self.mtp_nmax_label.grid(row=7, column=0, sticky="e", pady=2)
-        self.mtp_nmax_spin = ttk.Spinbox(self.local_frame, from_=1, to=64,
-                                         textvariable=self.llamacpp_spec_draft_n_max, width=8)
-        self.mtp_nmax_spin.grid(row=7, column=1, sticky="w", pady=2)
+        ttk.Label(self.local_frame, foreground="gray", justify="left", wraplength=760,
+                  text="说明：用「字幕转写」页配置的 crispasr.exe 启动本地翻译服务"
+                       "（--server --chat-model，OpenAI 兼容 /v1/chat/completions）；"
+                       "批量翻译时自动启动/复用，整批结束后自动关闭").grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         # 远程 LLM API
         self.remote_frame = ttk.LabelFrame(trans_frame, text="远程 LLM API", padding=6)
@@ -1821,10 +1820,6 @@ class CrispASRGui:
         ttk.Checkbutton(common_frame, text="背景用已译上文（术语更一致）",
                         variable=self.context_use_translated).grid(
             row=2, column=2, columnspan=2, sticky="w", padx=(20, 0), pady=2)
-
-        ttk.Checkbutton(common_frame, text="思考模式（非 Hy-MT3 模型用）",
-                        variable=self.translate_enable_thinking).grid(
-            row=3, column=2, columnspan=2, sticky="w", padx=(20, 0), pady=2)
 
         # 提示词模板（留空 = 使用内置默认）
         prompt_frame = ttk.LabelFrame(trans_frame, text="翻译提示词模板（留空使用内置默认）",
@@ -1898,7 +1893,7 @@ class CrispASRGui:
         ttk.Combobox(frm_s2, textvariable=self.live_target_lang_var, state="readonly",
                      width=12, values=[label for label, _ in LIVE_TRANSLATE_TARGETS]).grid(
             row=1, column=1, sticky="w", **pad)
-        ttk.Label(frm_s2, text="本地 llama.cpp-server 路径与 GPU 层数沿用「字幕翻译」页设置",
+        ttk.Label(frm_s2, text="翻译服务由 crispasr --server 提供，GPU 层数沿用「字幕翻译」页设置",
                   foreground="gray").grid(row=1, column=2, sticky="w", padx=(12, 10), pady=4)
 
         # ---- 实时预览：左原文 / 右译文 ----
@@ -2081,15 +2076,15 @@ class CrispASRGui:
         """刷新「实时翻译」页的 ASR 模型提示与固定 Hy-MT3-1.8B 模型状态"""
         if not hasattr(self, "live_trans_model_lbl"):
             return
-        path = find_live_translate_model(self.extra_models)
+        path = find_translate_model(self.extra_models)
         if path:
             self.live_trans_model_lbl.config(
-                text=f"{LIVE_TRANSLATE_MODEL_LABEL}（固定） · 已找到: {os.path.basename(path)}",
+                text=f"{TRANSLATE_MODEL_LABEL}（固定） · 已找到: {os.path.basename(path)}",
                 foreground="green")
         else:
             self.live_trans_model_lbl.config(
-                text=f"{LIVE_TRANSLATE_MODEL_LABEL}（固定） · 未找到 "
-                     f"{LIVE_TRANSLATE_MODEL_LABEL}*.gguf（请放入 models 目录）",
+                text=f"{TRANSLATE_MODEL_LABEL}（固定） · 未找到 "
+                     f"{TRANSLATE_MODEL_LABEL}*.gguf（请放入 models 目录）",
                 foreground="#c0392b")
         model = self.live_asr_model_var.get()
         if not model:
@@ -2115,13 +2110,6 @@ class CrispASRGui:
         else:
             self.local_frame.grid_remove()
             self.remote_frame.grid()
-
-    def _on_mtp_toggle(self):
-        enabled = self.llamacpp_mtp_enabled.get()
-        state = "normal" if enabled else "disabled"
-        self.mtp_model_entry.config(state=state)
-        self.mtp_model_btn.config(state=state)
-        self.mtp_nmax_spin.config(state=state)
 
     # ---------------- 配置持久化 ----------------
     def _prompt_template(self) -> str:
@@ -2190,20 +2178,15 @@ class CrispASRGui:
         self.use_aligner_var.set(bool(cfg.get("use_aligner", self.use_aligner_var.get())))
         self.translate_enabled_var.set(bool(cfg.get("translate_enabled", True)))
         self.translate_mode_var.set(cfg.get("translate_mode", "local"))
-        self.llamacpp_server_path.set(cfg.get("llamacpp_server_path", ""))
-        self.llamacpp_model_path.set(cfg.get("llamacpp_model_path", ""))
-        self.llamacpp_port.set(int(cfg.get("llamacpp_port", 8080)))
-        self.llamacpp_ngl.set(int(cfg.get("llamacpp_ngl", 99)))
-        self.llamacpp_mtp_enabled.set(bool(cfg.get("llamacpp_mtp_enabled", False)))
-        self.llamacpp_mtp_model_path.set(cfg.get("llamacpp_mtp_model_path", ""))
-        self.llamacpp_spec_draft_n_max.set(int(cfg.get("llamacpp_spec_draft_n_max", 5)))
+        self.local_translate_model.set(cfg.get("local_translate_model", ""))
+        self.local_translate_port.set(int(cfg.get("local_translate_port", 8080)))
+        self.local_translate_gpu_layers.set(int(cfg.get("local_translate_gpu_layers", -1)))
         self.remote_api_url.set(cfg.get("remote_api_url", ""))
         self.remote_api_key.set(cfg.get("remote_api_key", ""))
         self.remote_model_name.set(cfg.get("remote_model_name", ""))
         self.target_lang.set(cfg.get("target_lang", "简体中文"))
         self.context_size.set(int(cfg.get("context_size", 5)))
         self.context_use_translated.set(bool(cfg.get("context_use_translated", True)))
-        self.translate_enable_thinking.set(bool(cfg.get("translate_enable_thinking", False)))
         self.translate_source_lang_var.set(cfg.get("translate_source_lang", "") or "跟随识别语言")
         tpl = cfg.get("translate_prompt", "") or ""
         if tpl:
@@ -2272,13 +2255,9 @@ class CrispASRGui:
             "use_aligner": self.use_aligner_var.get(),
             "translate_enabled": self.translate_enabled_var.get(),
             "translate_mode": self.translate_mode_var.get(),
-            "llamacpp_server_path": self.llamacpp_server_path.get(),
-            "llamacpp_model_path": self.llamacpp_model_path.get(),
-            "llamacpp_port": self.llamacpp_port.get(),
-            "llamacpp_ngl": self.llamacpp_ngl.get(),
-            "llamacpp_mtp_enabled": self.llamacpp_mtp_enabled.get(),
-            "llamacpp_mtp_model_path": self.llamacpp_mtp_model_path.get(),
-            "llamacpp_spec_draft_n_max": self.llamacpp_spec_draft_n_max.get(),
+            "local_translate_model": self.local_translate_model.get(),
+            "local_translate_port": _var_int(self.local_translate_port, 8080),
+            "local_translate_gpu_layers": _var_int(self.local_translate_gpu_layers, -1),
             "remote_api_url": self.remote_api_url.get(),
             "remote_api_key": self.remote_api_key.get(),
             "remote_model_name": self.remote_model_name.get(),
@@ -2291,7 +2270,6 @@ class CrispASRGui:
                                  else self._prompt_template()),
             "translate_source_lang": ("" if self.translate_source_lang_var.get() == "跟随识别语言"
                                       else self.translate_source_lang_var.get()),
-            "translate_enable_thinking": self.translate_enable_thinking.get(),
             "live_asr_model": self.live_asr_model_var.get(),
             "live_source_lang": self._live_lang_code(),
             "live_target_lang": self.live_target_lang_var.get(),
@@ -2477,7 +2455,7 @@ class CrispASRGui:
     def _check_server(self):
         api_key = ""
         if self.translate_mode_var.get() == "local":
-            port = self.llamacpp_port.get()
+            port = _var_int(self.local_translate_port, 8080)
             url = f"http://127.0.0.1:{port}/v1"
         else:
             url = self.remote_api_url.get().rstrip("/")
@@ -2613,13 +2591,20 @@ class CrispASRGui:
 
     # ---------------- 字幕翻译运行 ----------------
     def _check_translate_params(self) -> bool:
-        """校验翻译引擎参数（本地 llama.cpp-server / 远程 API）"""
+        """校验翻译引擎参数（本地 crispasr 翻译服务 / 远程 API）"""
         if self.translate_mode_var.get() == "local":
-            if not self.llamacpp_server_path.get().strip():
-                messagebox.showwarning("提示", "请设置 llama.cpp-server 路径")
+            exe = self._exe_path()
+            if not os.path.isfile(exe):
+                messagebox.showerror(
+                    "错误", f"未找到 crispasr.exe：\n{exe}\n\n"
+                             "请点击「字幕转写」页「程序与模型设置」中的「导入」选择 crispasr.exe")
                 return False
-            if not self.llamacpp_model_path.get().strip():
-                messagebox.showwarning("提示", "请设置翻译模型路径")
+            model_path = self.local_translate_model.get().strip()
+            if not model_path:
+                messagebox.showwarning("提示", "请设置本地翻译模型路径（GGUF）")
+                return False
+            if not os.path.isfile(model_path):
+                messagebox.showerror("错误", f"翻译模型文件不存在：\n{model_path}")
                 return False
         else:
             if not self.remote_api_url.get().strip():
@@ -2685,7 +2670,7 @@ class CrispASRGui:
             self._update_progress(100, f"全部完成 ({total_files} 个文件)")
             self._log(f"═══ 全部任务完成: {total_files} 个文件，总耗时 {elapsed:.1f}s ({elapsed/60:.1f}min) ═══")
 
-        self._stop_llamacpp()
+        self._stop_translate_server()
         self.running = False
         self.stop_flag = False
         self.ui_queue.put(self._on_finish_ui)
@@ -2836,22 +2821,11 @@ class CrispASRGui:
             return
         if not self._check_model_file(model, "ASR 模型"):
             return
-        trans_model = find_live_translate_model(self.extra_models)
+        trans_model = find_translate_model(self.extra_models)
         if not trans_model:
             messagebox.showerror(
-                "错误", f"未找到固定的实时翻译模型 {LIVE_TRANSLATE_MODEL_LABEL}。\n\n"
-                         f"请将 {LIVE_TRANSLATE_MODEL_LABEL}*.gguf 放入 models 目录后重试：\n{MODELS_DIR}")
-            return
-        server_path = self.llamacpp_server_path.get().strip()
-        if not server_path:
-            messagebox.showwarning(
-                "提示", "请先在「字幕翻译」选项卡的「本地 llama.cpp-server」中设置 server 路径"
-                         "（llama-server.exe）")
-            return
-        if not os.path.isfile(server_path):
-            messagebox.showerror(
-                "错误", f"llama.cpp-server 不存在：\n{server_path}\n\n"
-                         "请在「字幕翻译」选项卡中重新设置本地 llama.cpp-server 路径")
+                "错误", f"未找到固定的实时翻译模型 {TRANSLATE_MODEL_LABEL}。\n\n"
+                         f"请将 {TRANSLATE_MODEL_LABEL}*.gguf 放入 models 目录后重试：\n{MODELS_DIR}")
             return
         target_label = self.live_target_lang_var.get()
         target_lang = dict(LIVE_TRANSLATE_TARGETS).get(target_label)
@@ -2879,9 +2853,8 @@ class CrispASRGui:
             "source_lang_code": self._live_lang_code(),
             "source_lang_name": self._live_source_lang_name(),
             "target_lang": target_lang,
-            "server_path": server_path,
             "translate_model_path": trans_model,
-            "ngl": _var_int(self.llamacpp_ngl, 99),
+            "gpu_layers": _var_int(self.local_translate_gpu_layers, -1),
             "threads": str(self.threads_var.get() or "4"),
             "device": self.device_var.get(),
             "vad_model_arg": vad_arg,
@@ -2918,25 +2891,25 @@ class CrispASRGui:
     def _do_live_translate(self, session, cfg):
         """实时翻译工作线程：crispasr 麦克风流式 ASR → 队列 → Hy-MT3-1.8B 翻译"""
         asr_proc = None
-        llama_proc = None
+        trans_proc = None
         trans_q = queue.Queue()
         trans_thread = None
         t_start = time.time()
         try:
-            # ---- 启动固定模型的 llama.cpp-server（Hy-MT3-1.8B） ----
+            # ---- 启动 crispasr 翻译服务（固定模型 Hy-MT3-1.8B） ----
             self._rt_set_state_async(session, "启动翻译模型 Hy-MT3-1.8B …", "#b8860b")
             port = find_free_port()
             base_url = f"http://127.0.0.1:{port}/v1"
-            self._log(f"正在启动实时翻译服务（{LIVE_TRANSLATE_MODEL_LABEL}，端口 {port}）...")
+            self._log(f"正在启动实时翻译服务（{TRANSLATE_MODEL_LABEL}，端口 {port}）...")
             try:
-                llama_proc = start_llamacpp_server(
-                    cfg["server_path"], cfg["translate_model_path"], port,
-                    ngl=cfg["ngl"], on_log=self._log)
+                trans_proc = start_crispasr_chat_server(
+                    cfg["exe"], cfg["translate_model_path"], port,
+                    gpu_layers=cfg["gpu_layers"], on_log=self._log)
             except Exception as e:
                 self._log(f"❌ 启动实时翻译模型失败: {e}")
                 self._rt_set_state_async(session, "启动失败（翻译模型）", "#c0392b")
                 return
-            self.live_llamacpp_proc = llama_proc
+            self.live_translate_proc = trans_proc
             if self.stop_flag:
                 return
 
@@ -2960,8 +2933,7 @@ class CrispASRGui:
                             target_lang=cfg["target_lang"],
                             max_retries=2,
                             source_lang=cfg["source_lang_name"],
-                            sampling=TRANSLATE_SAMPLING_LOCAL,
-                            enable_thinking=False)
+                            sampling=TRANSLATE_SAMPLING_LOCAL)
                     except Exception as e:
                         self._log(f"⚠ 实时翻译失败: {text}（{e}）")
                         self._rt_ui(lambda s=session, r=row, t=ts:
@@ -3105,10 +3077,10 @@ class CrispASRGui:
                            and time.time() < deadline):
                         trans_thread.join(timeout=0.2)
                     trans_thread.join(timeout=1.0)
-            if llama_proc is not None:
-                stop_llamacpp_server(llama_proc, self._log)
-                if self.live_llamacpp_proc is llama_proc:
-                    self.live_llamacpp_proc = None
+            if trans_proc is not None:
+                stop_translate_server(trans_proc, self._log)
+                if self.live_translate_proc is trans_proc:
+                    self.live_translate_proc = None
             elapsed = time.time() - t_start
             self._log(f"═══ 实时翻译结束（本次耗时 {elapsed:.1f}s）═══")
 
@@ -3284,7 +3256,7 @@ class CrispASRGui:
             self._log(f"═══ 全部任务完成: {total_files} 个文件，总耗时 {elapsed:.1f}s ({elapsed/60:.1f}min) ═══")
 
         self._cleanup_tmp()
-        self._stop_llamacpp()
+        self._stop_translate_server()
         self.running = False
         self.stop_flag = False
         self.ui_queue.put(self._on_finish_ui)
@@ -3352,12 +3324,12 @@ class CrispASRGui:
 
         is_local = self.translate_mode_var.get() == "local"
         if is_local:
-            base_url = f"http://127.0.0.1:{self.llamacpp_port.get()}/v1"
+            base_url = f"http://127.0.0.1:{_var_int(self.local_translate_port, 8080)}/v1"
             model_name = "local"
             api_key = "not-needed"
-            # 批量翻译时复用同一个 llama.cpp-server 进程，避免每个文件都重新加载模型；
+            # 批量翻译时复用同一个 crispasr 翻译服务进程，避免每个文件都重新加载模型；
             # 进程由调用方（_do_process / _do_translate）在整批任务结束后统一停止
-            if not self._ensure_llamacpp():
+            if not self._ensure_translate_server():
                 return
         else:
             base_url = self.remote_api_url.get().rstrip("/")
@@ -3368,11 +3340,6 @@ class CrispASRGui:
             pct = int((file_idx + base_off + (done / total) * (1.0 - base_off))
                       / total_files * 100)
             self._update_progress(pct, f"翻译: {done}/{total}")
-
-        enable_thinking = self.translate_enable_thinking.get()
-        if enable_thinking and not is_local:
-            self._log("⚠ 思考模式仅对本地 llama.cpp 生效，远程 API 已忽略该选项")
-            enable_thinking = False
 
         result = translate_subtitles(
             subtitles, model_name, base_url, api_key,
@@ -3387,7 +3354,6 @@ class CrispASRGui:
             source_lang=self._resolve_source_lang(),
             sampling=(TRANSLATE_SAMPLING_LOCAL if is_local
                       else TRANSLATE_SAMPLING_REMOTE),
-            enable_thinking=enable_thinking,
             context_use_translated=self.context_use_translated.get())
 
         if result["stopped"]:
@@ -3735,30 +3701,27 @@ class CrispASRGui:
                 return code
         return "auto"
 
-    def _stop_llamacpp(self):
-        if self.llamacpp_proc is not None:
-            stop_llamacpp_server(self.llamacpp_proc, self._log)
-            self.llamacpp_proc = None
+    def _stop_translate_server(self):
+        if self.translate_server_proc is not None:
+            stop_translate_server(self.translate_server_proc, self._log)
+            self.translate_server_proc = None
 
-    def _ensure_llamacpp(self) -> bool:
-        """确保本地 llama.cpp-server 已启动（批量翻译时复用同一进程）"""
-        if self.llamacpp_proc is not None and self.llamacpp_proc.poll() is None:
+    def _ensure_translate_server(self) -> bool:
+        """确保本地 crispasr 翻译服务已启动（批量翻译时复用同一进程）"""
+        if self.translate_server_proc is not None and self.translate_server_proc.poll() is None:
             return True
-        self._log("正在启动本地 llama.cpp-server...")
+        self._log("正在启动本地 crispasr 翻译服务...")
         try:
-            self.llamacpp_proc = start_llamacpp_server(
-                self.llamacpp_server_path.get().strip(),
-                self.llamacpp_model_path.get().strip(),
-                self.llamacpp_port.get(),
-                ngl=self.llamacpp_ngl.get(),
-                mtp_enabled=self.llamacpp_mtp_enabled.get(),
-                mtp_model_path=self.llamacpp_mtp_model_path.get().strip(),
-                spec_draft_n_max=self.llamacpp_spec_draft_n_max.get(),
+            self.translate_server_proc = start_crispasr_chat_server(
+                self._exe_path(),
+                self.local_translate_model.get().strip(),
+                _var_int(self.local_translate_port, 8080),
+                gpu_layers=_var_int(self.local_translate_gpu_layers, -1),
                 on_log=self._log)
             return True
         except Exception as e:
-            self._log(f"启动 llama.cpp-server 失败: {e}")
-            self.llamacpp_proc = None
+            self._log(f"启动 crispasr 翻译服务失败: {e}")
+            self.translate_server_proc = None
             return False
 
     def _on_cancel(self):
@@ -3789,10 +3752,10 @@ class CrispASRGui:
                 return
             self._on_cancel()
         self._save_config()
-        self._stop_llamacpp()
-        if self.live_llamacpp_proc is not None:
-            stop_llamacpp_server(self.live_llamacpp_proc, None)
-            self.live_llamacpp_proc = None
+        self._stop_translate_server()
+        if self.live_translate_proc is not None:
+            stop_translate_server(self.live_translate_proc, None)
+            self.live_translate_proc = None
         self.root.destroy()
 
 
