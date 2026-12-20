@@ -2,7 +2,7 @@
 """
 crispasr 图形界面 (tkinter)
 - 扫描 models 目录中的模型，自动匹配后端 / 对齐器 / VAD
-- 支持导入外部 crispasr.exe；ASR / 对齐器 / VAD / TTS / tokenizer 模型可在「模型管理」中在线下载或导入外部文件
+- 支持导入外部 crispasr.exe；ASR / TTS / VAD / 分词器 / 对齐器 / 翻译模型可在「模型管理」中在线下载或导入外部文件
 - 批量处理媒体文件（音频/视频），统一用 ffmpeg 预处理为 16kHz/单声道/16-bit WAV 再识别（不分割，直接整段识别）
 - 声音克隆参考音频同样自动用 ffmpeg 归一化为标准 WAV（修复 24-bit/48k/立体声导致 bake voice 失败）
 - 「字幕转写」可选：识别完成后自动翻译字幕（生成 .zh.srt）
@@ -232,6 +232,8 @@ def infer_backend(filename: str) -> str:
         return "canary"
     if "parakeet" in name:
         return "parakeet"
+    if "haas" in name:
+        return "haas"
     if "cohere" in name:
         return "cohere"
     if "granite" in name:
@@ -475,7 +477,7 @@ def _var_float(var, default: float = 0.0) -> float:
 # ---------------------------------------------------------------------------
 # 模型在线下载
 #
-# 可下载的模型目录（ASR / 对齐器 / VAD / TTS / tokenizer），全部来自 Hugging Face
+# 可下载的模型目录（ASR / TTS / VAD / 分词器 / 对齐器 / 翻译模型），全部来自 Hugging Face
 # 上的公开 GGUF 仓库。下载地址：{endpoint}/{repo}/resolve/main/{file}
 # ---------------------------------------------------------------------------
 def _cat(cat, label, repo, file, mb, note=""):
@@ -495,6 +497,12 @@ MODEL_CATALOG = [
          "qwen3-asr-1.7b-q8_0.gguf", 2507, "精度更高，速度较慢"),
     _cat("asr", "Parakeet TDT 0.6B v3 (q4_k)", "cstr/parakeet-tdt-0.6b-v3-GGUF",
          "parakeet-tdt-0.6b-v3-q4_k.gguf", 418, "轻量快速，自带词级时间戳"),
+    _cat("asr", "Haas-ja v1.0 (q8_0)", "cstr/Haas-ja-v1.0-GGUF",
+         "haas-ja-v1.0-q8_0.gguf", 626, "日语专用，速度快，推荐；自带词级时间戳，无需对齐器"),
+    _cat("asr", "Haas-ja v1.0 (q4_k)", "cstr/Haas-ja-v1.0-GGUF",
+         "haas-ja-v1.0-q4_k.gguf", 368, "更轻量；日语专用，自带词级时间戳，无需对齐器"),
+    _cat("asr", "Haas-ja v1.0 (f16)", "cstr/Haas-ja-v1.0-GGUF",
+         "haas-ja-v1.0-f16.gguf", 1176, "全精度权重；日语专用，自带词级时间戳，无需对齐器"),
     _cat("asr", "Canary 1B v2 (q5_0)", "cstr/canary-1b-v2-GGUF",
          "canary-1b-v2-q5_0.gguf", 720, "欧洲多语言，自带时间戳"),
     _cat("asr", "Canary 1B v2 (q8_0)", "cstr/canary-1b-v2-GGUF",
@@ -546,6 +554,11 @@ MODEL_CATALOG = [
          "qwen3-tts-tokenizer-12hz-q8_0.gguf", 291, "Qwen3-TTS 必需的伴随模型"),
     _cat("tokenizer", "Qwen3-TTS Tokenizer 12Hz (f16)", "cstr/qwen3-tts-tokenizer-12hz-GGUF",
          "qwen3-tts-tokenizer-12hz.gguf", 359, "Qwen3-TTS 必需的伴随模型"),
+    # ---- 翻译模型（本地翻译 / 实时翻译，crispasr --server --chat-model） ----
+    _cat("translate", "Hy-MT3 1.8B (Q4_K_M)", "tencent/Hy-MT3-1.8B-GGUF",
+         "Hy-MT3-1.8B-Q4_K_M.gguf", 1286, "本地 / 实时翻译默认模型，体积适中，推荐"),
+    _cat("translate", "Hy-MT3 1.8B (Q8_0)", "tencent/Hy-MT3-1.8B-GGUF",
+         "Hy-MT3-1.8B-Q8_0.gguf", 1820, "精度更高，体积更大"),
 ]
 
 
@@ -2356,6 +2369,8 @@ class CrispASRGui:
         aligner_note = ""
         if self.use_aligner_var.get() and self.aligner_var.get():
             aligner_note = f"  |  对齐器: {self.aligner_var.get()} (生成句子级字幕时间戳)"
+        if backend == "haas":
+            aligner_note += "  |  日语专用，自带词级时间戳"
 
         if backend in ALIGNER_REQUIRED_BACKENDS and not self.use_aligner_var.get():
             self.status_lbl.config(
@@ -2386,7 +2401,8 @@ class CrispASRGui:
         else:
             backend = infer_backend(model)
             note = ("（实时流式识别仅输出文本、不需要对齐器，按 VAD 断句）"
-                    if backend in ALIGNER_REQUIRED_BACKENDS else "")
+                    if backend in ALIGNER_REQUIRED_BACKENDS else
+                    ("（日语专用，自带词级时间戳）" if backend == "haas" else ""))
             self.live_asr_status_lbl.config(
                 text=f"推测后端: {backend}{note}", foreground="#555")
 
@@ -4345,11 +4361,12 @@ class CrispASRGui:
 # 模型管理对话框
 # ---------------------------------------------------------------------------
 class ModelManagerDialog(tk.Toplevel):
-    """模型管理：在线下载 ASR / 对齐器 / VAD / TTS / tokenizer 模型到 models 目录，
+    """模型管理：在线下载 ASR / TTS / VAD / 分词器 / 对齐器 / 翻译模型到 models 目录，
     或导入外部模型文件（只登记路径，不复制）。下载支持断点续传与取消。"""
 
-    CATEGORIES = [("全部", ""), ("ASR 主模型", "asr"), ("对齐器", "aligner"),
-                  ("VAD", "vad"), ("TTS / 声音克隆", "tts"), ("TTS Tokenizer", "tokenizer")]
+    CATEGORIES = [("全部", ""), ("ASR 模型", "asr"), ("TTS 模型", "tts"),
+                  ("VAD 模型", "vad"), ("分词器", "tokenizer"),
+                  ("对齐器", "aligner"), ("翻译模型", "translate")]
 
     def __init__(self, app):
         super().__init__(app.root)
@@ -4468,14 +4485,13 @@ class ModelManagerDialog(tk.Toplevel):
         if not only_new:
             lines.append("── 在线下载（保存到 models 目录）──")
             self._rows.append(None)
-        listed = set()
+        listed = {os.path.normcase(self._dest(item)) for item in MODEL_CATALOG}
         for item in MODEL_CATALOG:
             if cat and item["cat"] != cat:
                 continue
             status = self._status(item)
             if only_new and status == "已安装":
                 continue
-            listed.add(os.path.normcase(self._dest(item)))
             mark = "✔" if status == "已安装" else ("◐" if status == "续传" else "○")
             lines.append(f" {mark}  {item['label']}   {fmt_size(item['mb'])}   [{status}]")
             self._rows.append(item)

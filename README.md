@@ -9,7 +9,7 @@ crispasr（本地 GGUF 语音识别 / TTS 引擎）的图形界面（Python + tk
 - **转写进度**：解析 crispasr `-pp` 输出的切片进度，识别过程中实时刷新进度条；开启自动翻译时，单个文件的识别与翻译各占 50% 进度
 - **批量处理**：一次添加整个目录，支持音频与视频；视频/非常规格式自动用 ffmpeg 归一化为 16kHz/单声道/16-bit WAV 后整段识别
 - **多语言**：中/英/日/韩/法/德/西/葡/意/俄/荷/阿/印地/粤语 + 自动检测
-- **模型管理**：32 项模型在线下载（ASR / CTC 对齐器 / VAD / TTS / tokenizer），支持断点续传、Hugging Face 镜像切换、导入外部 `.gguf`
+- **模型管理**：37 项模型在线下载，按 ASR 模型 / TTS 模型 / VAD 模型 / 分词器 / 对齐器 / 翻译模型分类筛选；支持断点续传、Hugging Face 镜像切换、导入外部 `.gguf`
 - **大模型翻译**：本地 crispasr 翻译服务（`crispasr --server --chat-model`）或远程 OpenAI 兼容 API；相邻短字幕自动合块翻译（按行回填）、上下文感知、提示词完全可自定义
 - **实时翻译**：两段式管线——麦克风流式 ASR 识别（模型、麦克风、VAD 断句参数可选）→ 固定 Hy-MT3-1.8B 逐句翻译，翻译语言可选中文/英文/日文，预览区左原文右译文实时刷新
 - **抗幻觉参数**：VAD 阈值/最短语音/最长语音段、单条字数上限、跨块去重、纯标点字幕清理、禁用温度回退、非语音 token 抑制
@@ -22,7 +22,7 @@ crispasr（本地 GGUF 语音识别 / TTS 引擎）的图形界面（Python + tk
 | --- | --- |
 | 系统 | Windows 10/11（依赖 `CREATE_NO_WINDOW`、Vulkan 后端；其它平台需自行替换 crispasr 可执行文件） |
 | Python | 3.8+ 且带 tkinter（官方安装包勾选 *tcl/tk and IDLE*），本项目在 3.10 上验证 |
-| crispasr | `crispasr.exe`，随官方发布包（如 `crispasr-windows-x86_64-vulkan.zip`）发布 |
+| crispasr | `crispasr.exe`，随官方发布包（如 `crispasr-windows-x86_64-vulkan.zip`）发布；使用 Haas-ja 模型需 v0.8.50 及以上 |
 | ffmpeg | 优先自动从 `PATH` 查找；找不到时在「字幕转写」页「程序与模型设置」中手动选择 `ffmpeg.exe` |
 | 翻译功能（可选） | 翻译模型 GGUF（如 Hy-MT3-1.8B，由 `crispasr --server --chat-model` 加载）；或一个 OpenAI 兼容 API 端点 |
 
@@ -71,7 +71,7 @@ CrispASR-GUI/
 1. 打开「模型管理」，下载一个 ASR 模型（后端需要的对齐器 / VAD / tokenizer 伴随模型一并下载）
 2. 「添加文件...」或「添加目录...」批量加入媒体文件；**也可以直接添加 `.srt`**，该条目按「仅翻译」处理
 3. 选择语言、设备（`auto (自动)` / `GPU (Vulkan)` / `CPU`）、线程数
-4. 后端自身不输出词级时间戳时（`qwen3` / `voxtral` / `granite` / `mega-asr`）需勾选 **CTC 强制对齐** 并准备对齐器模型；`cohere` 系列自带时间戳，可不装
+4. 后端自身不输出词级时间戳时（`qwen3` / `voxtral` / `granite` / `mega-asr`）需勾选 **CTC 强制对齐** 并准备对齐器模型；`cohere` / `parakeet` / `haas` 系列自带时间戳，可不装
 5. 点「开始处理」；进度条在转写过程中实时刷新（解析 crispasr `-pp` 的切片进度），若勾选 **转写完成后自动翻译字幕**，单个文件识别与翻译各占 50% 进度，识别成功后立即接着翻译出 `.zh.srt`
 
 ### 2. 字幕翻译
