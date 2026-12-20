@@ -89,10 +89,11 @@ CLONE_LANGS = [
 ]
 
 # 实时翻译目标语言（界面显示名 → 发给 Hy-MT3 的语言全称）
+# 中文提示词中应使用中文语言名（Hy-MT3 模型卡要求，用英文/日文名会降低指令遵循度）
 LIVE_TRANSLATE_TARGETS = [
     ("中文", "简体中文"),
-    ("英文", "English"),
-    ("日文", "日本語"),
+    ("英文", "英语"),
+    ("日文", "日语"),
 ]
 # 本地翻译默认 / 实时翻译固定使用的翻译模型（按文件名匹配）
 TRANSLATE_MODEL_KEY = "hy-mt3-1.8b"
@@ -177,7 +178,8 @@ DEFAULT_CONFIG = {
 #
 # 提示词结构参照腾讯混元 Hy-MT3 官方指令格式（模型卡「Hy-MT3 翻译任务指令示例」：
 # Default Translation + Structured Data 2 带背景信息版本），并针对字幕场景补充了
-# 「只输出译文」「保持换行/占位符」「长度贴近原文」等硬约束。
+# 「只输出译文」「按行对应、保持行数」「术语与背景一致」等约束。
+# 指令保持精简：Hy-MT3 是专用翻译模型，冗长的附加规则反而会干扰其遵循度。
 #
 # 可用占位符：
 #   {background_section}  背景信息整块（无上下文时为空串）
@@ -188,18 +190,12 @@ DEFAULT_CONFIG = {
 #   {source_clause}      「（源语言：日语）」等说明（未知源语言时为空串）
 # ---------------------------------------------------------------------------
 DEFAULT_TRANSLATE_PROMPT = (
-    "{background_section}【翻译要求】\n"
-    "1. {bg_clause}将【待翻译文本】翻译为{target_lang}{source_clause}。\n"
-    "2. 只输出【待翻译文本】的译文本身，不要输出解释、前缀、注释、原文或任何多余内容。\n"
-    "3. 若上方提供了【背景信息】，它仅用于理解语境、统一译名/术语/称谓和把握语气，"
-    "不要翻译、复述或输出其中的内容。\n"
-    "4. 与上下文保持一致：同一人名、专有名词、术语沿用上下文已有译法；"
-    "代词、敬语、语气等依赖上下文的部分按上下文正确处理；不要臆造原文没有的信息。\n"
-    "5. 保留原文的换行结构（原文分几行，译文就分几行）；"
-    "占位符（如 %s、{{var}}、$1）和数字必须原样保留、数量与原文一致，不可遗漏、增译或转义；"
-    "标点使用{target_lang}的规范写法，不必与原文逐个对应。\n"
-    "6. 译文自然、口语化、简洁，符合{target_lang}的表达习惯，适合作为影视字幕，"
-    "长度与原文接近，不要逐字硬译，不要合并或拆分原文的句子。\n"
+    "{background_section}"
+    "{bg_clause}将以下文本逐行翻译为{target_lang}{source_clause}，"
+    "注意只需要输出译文本身，不要额外解释，不要输出原文或复述背景信息。\n"
+    "【待翻译文本】按行给出时，原文有几行，译文就输出几行，逐行对应，"
+    "不要合并或拆分行；同一人名、术语、称谓与背景信息保持一致；"
+    "译文自然简洁，符合字幕表达习惯。\n"
     "\n"
     "【待翻译文本】\n"
     "{text}"
@@ -689,13 +685,14 @@ def _http_ok(url: str, timeout: float = 2.0) -> bool:
 
 
 def start_crispasr_chat_server(exe_path: str, model_path: str, port: int,
-                               gpu_layers: int = -1, ctx: int = 4096,
+                               gpu_layers: int = -1, ctx: int = 8192,
                                on_log=None) -> subprocess.Popen:
     """启动本地 crispasr HTTP 服务承载翻译模型（--server --chat-model）。
 
     服务提供 OpenAI 兼容的 POST /v1/chat/completions；GET /health 返回 200 且
     最小 chat 请求成功后才视为就绪（chat 模型加载失败时 /health 仍为 200，
-    仅 chat 接口返回 500）。"""
+    仅 chat 接口返回 500）。ctx 默认 8192（Hy-MT3 模型卡 max_context），
+    留足上下文背景 + 输出 token 的空间。"""
     cmd = [
         exe_path,
         "--server",
@@ -807,7 +804,14 @@ def _safe_format(template: str, **kwargs) -> str:
 
 # 模型偶尔给译文加上的外层杂质：常见前缀 / 代码围栏 / 整段包裹引号
 _TRANSLATE_PREFIX_RE = re.compile(
-    r'^(?:译文|翻译结果|翻译|输出|Translation|Translated(?:\s+text)?)\s*[:：]\s*', re.I)
+    r'^(?:[*_]{1,2}\s*)?'
+    r'(?:'
+    r'(?:译文|翻译结果|翻译如下|翻译|输出|Translation|Translated(?:\s+text)?)'
+    r'\s*(?:[*_]{1,2})?\s*[:：]\s*(?:[*_]{1,2})?\s*'
+    r'|(?:【译文】|\[译文\]|【翻译】|\[翻译\]|【翻译结果】|\[翻译结果\])'
+    r'\s*(?:[*_]{1,2})?\s*(?:[:：]\s*)?'
+    r')',
+    re.I)
 _QUOTE_PAIRS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"),
                 ("「", "」"), ("『", "』"))
 
@@ -1262,19 +1266,102 @@ def split_long_subtitles(subtitles, max_chars: int = 30):
     return out, split_count
 
 
+def _cue_span_ms(sub):
+    """返回字幕条目的 (start_ms, end_ms)；时间码无法解析时返回 None。"""
+    m = _SRT_TS_RE.match((sub.get("timestamp") or "").strip())
+    if not m:
+        return None
+    g = m.groups()
+    return (_ts_to_ms(g[0], g[1], g[2], g[3]),
+            _ts_to_ms(g[4], g[5], g[6], g[7]))
+
+
+def _build_translate_chunks(subtitles, max_lines: int = 3, max_chars: int = 120,
+                            max_gap_ms: int = 1500):
+    """把连续字幕合并成待翻译块，返回 [(start, end)]（end 为开区间）。
+
+    ASR 常把一句话拆成多条短字幕，逐条翻译缺少完整句子语境，容易出现
+    语序生硬、指代/词义判断错误；把 2~3 条一起送翻并按行回填能显著改善。
+    合并上限：单块最多 max_lines 行 / max_chars 字；相邻字幕间隔超过
+    max_gap_ms（换场/换人）时不合并。"""
+    chunks = []
+    total = len(subtitles)
+    start = 0
+    while start < total:
+        end = start + 1
+        first_text = (subtitles[start].get("text") or "").strip()
+        cur_lines = max(1, len([ln for ln in first_text.splitlines() if ln.strip()]))
+        cur_chars = len(first_text)
+        while end < total:
+            nxt = subtitles[end]
+            nxt_text = (nxt.get("text") or "").strip()
+            nxt_lines = max(1, len([ln for ln in nxt_text.splitlines() if ln.strip()]))
+            if cur_lines + nxt_lines > max_lines or cur_chars + len(nxt_text) > max_chars:
+                break
+            prev_span = _cue_span_ms(subtitles[end - 1])
+            nxt_span = _cue_span_ms(nxt)
+            if prev_span and nxt_span and (nxt_span[0] - prev_span[1]) > max_gap_ms:
+                break
+            end += 1
+            cur_lines += nxt_lines
+            cur_chars += len(nxt_text)
+        chunks.append((start, end))
+        start = end
+    return chunks
+
+
+def _build_translate_background(subtitles, translated, start: int, end: int,
+                                context_size: int,
+                                context_use_translated: bool) -> str:
+    """组装 [start, end) 这一块字幕的上下文背景。
+
+    前文取最近 context_size 条（默认用已译文本，保证术语/称谓一致），
+    后文取块后 context_size 条原文；每条内部的换行压成空格，避免模型
+    把背景中的一条多行字幕误当成多条。"""
+    if context_size <= 0:
+        return ""
+    total = len(subtitles)
+    prev_lines, next_lines = [], []
+    for j in range(max(0, start - context_size), start):
+        src = translated[j].get("text") if context_use_translated else subtitles[j].get("text")
+        line = (src or "").replace("\n", " ").strip()
+        if line:
+            prev_lines.append(line)
+    for j in range(end, min(total, end + context_size)):
+        line = (subtitles[j].get("text") or "").replace("\n", " ").strip()
+        if line:
+            next_lines.append(line)
+    bg_blocks = []
+    if prev_lines:
+        prev_label = "[上文·译文]" if context_use_translated else "[上文·原文]"
+        bg_blocks.append(prev_label + "\n" + "\n".join(prev_lines))
+    if next_lines:
+        bg_blocks.append("[下文·原文]\n" + "\n".join(next_lines))
+    return "\n".join(bg_blocks)
+
+
+def _split_translated_cue_lines(text: str):
+    """把模型返回的整块译文拆成非空行列表（去掉每行首尾空白）。"""
+    return [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+
+
 def translate_subtitles(subtitles, model: str, base_url: str, api_key: str,
                         target_lang: str, context_size: int, batch_size: int,
                         delay: float, on_progress=None, on_log=None,
                         check_stop=None, prompt_template: str = "",
                         source_lang: str = "", sampling: dict = None,
                         context_use_translated: bool = True):
-    """批量翻译字幕（上下文感知 + 批次 + 冷却）
+    """批量翻译字幕（上下文感知 + 合块翻译 + 批次冷却）
 
-    上下文（背景信息）取当前句前后各 context_size 条，分区标注：
+    相邻 2~3 条短字幕会合并成一块一起送翻（见 _build_translate_chunks）：
+    模型按行对应输出译文，再逐行回填到原字幕；若返回行数与原文不一致，
+    自动回退为逐条翻译，保证不会错位。单条/单块失败不中断整个文件：
+    保留原文、记录失败下标并继续；被 check_stop 中断时标记 stopped，
+    由调用方丢弃半成品。
+
+    上下文（背景信息）按块取前 context_size 条 + 后 context_size 条，分区标注：
       - 前文（上文）默认用「译文」，让术语/称谓在整片中保持一致（可关）；
       - 后文（下文）用「原文」，避免提前泄露译法。
-    单条失败不中断整个文件：保留原文、记录失败下标并继续；
-    被 check_stop 中断时标记 stopped，由调用方丢弃半成品。
 
     返回 dict:
       subtitles : 翻译后的字幕列表（失败/未及翻译的条目保留原文）
@@ -1285,69 +1372,93 @@ def translate_subtitles(subtitles, model: str, base_url: str, api_key: str,
     total = len(subtitles)
     failed = []
     stopped = False
+    batch_size = max(1, int(batch_size or 1))
+    next_delay_at = batch_size
 
-    for batch_start in range(0, total, batch_size):
+    def report_progress(idx):
+        if on_progress:
+            on_progress(idx + 1, total)
+
+    def translate_one(idx):
+        """逐条翻译（单条字幕或合块失败的回退路径），成功返回 True。"""
+        current = subtitles[idx]['text']
+        background_text = _build_translate_background(
+            subtitles, translated, idx, idx + 1, context_size, context_use_translated)
+        try:
+            translated_text = translate_text(
+                current, base_url, model, api_key, background_text, target_lang,
+                prompt_template=prompt_template, source_lang=source_lang,
+                sampling=sampling, on_log=on_log)
+        except Exception as e:
+            failed.append(idx)
+            if on_log:
+                on_log(f"⚠ 翻译失败，保留原文 [{idx+1}/{total}]: {current}（{e}）")
+            report_progress(idx)
+            return False
+        translated[idx]['text'] = translated_text
+        report_progress(idx)
+        if on_log:
+            on_log(f"翻译: [{idx+1}/{total}] {current} → {translated_text}")
+        return True
+
+    for chunk_start, chunk_end in _build_translate_chunks(subtitles):
         if check_stop and check_stop():
             stopped = True
             break
-        batch_end = min(batch_start + batch_size, total)
-
-        for idx in range(batch_start, batch_end):
-            if check_stop and check_stop():
-                stopped = True
-                break
-            current = subtitles[idx]['text']
-
-            bg_start = max(0, idx - context_size)
-            bg_end = min(total, idx + context_size + 1)
-            prev_lines, next_lines = [], []
-            for j in range(bg_start, bg_end):
-                if j == idx:
-                    continue
-                if j < idx:
-                    prev_lines.append(translated[j]['text'] if context_use_translated
-                                      else subtitles[j]['text'])
-                else:
-                    next_lines.append(subtitles[j]['text'])
-            # 分区标注：前文（译文或原文）与后文（原文）分块，模型才能分清方向与边界
-            bg_blocks = []
-            if prev_lines:
-                prev_label = "[上文·译文]" if context_use_translated else "[上文·原文]"
-                bg_blocks.append(prev_label + "\n" + "\n".join(prev_lines))
-            if next_lines:
-                bg_blocks.append("[下文·原文]\n" + "\n".join(next_lines))
-            background_text = "\n".join(bg_blocks)
-
+        if chunk_end - chunk_start == 1:
+            translate_one(chunk_start)
+        else:
+            chunk = subtitles[chunk_start:chunk_end]
+            chunk_text = "\n".join((s.get('text') or '').strip() for s in chunk)
+            expected_lines = sum(
+                max(1, len([ln for ln in (s.get('text') or '').splitlines() if ln.strip()]))
+                for s in chunk)
+            background_text = _build_translate_background(
+                subtitles, translated, chunk_start, chunk_end,
+                context_size, context_use_translated)
+            raw = None
             try:
-                translated_text = translate_text(current, base_url, model, api_key,
-                                                 background_text, target_lang,
-                                                 prompt_template=prompt_template,
-                                                 source_lang=source_lang,
-                                                 sampling=sampling,
-                                                 on_log=on_log)
+                raw = translate_text(
+                    chunk_text, base_url, model, api_key, background_text,
+                    target_lang, prompt_template=prompt_template,
+                    source_lang=source_lang, sampling=sampling, on_log=on_log)
             except Exception as e:
-                failed.append(idx)
                 if on_log:
-                    on_log(f"⚠ 翻译失败，保留原文 [{idx+1}/{total}]: {current}（{e}）")
-                if on_progress:
-                    on_progress(idx + 1, total)
-                continue
-            translated[idx]['text'] = translated_text
-
-            if on_progress:
-                on_progress(idx + 1, total)
-            if on_log:
-                on_log(f"翻译: [{idx+1}/{total}] {current} → {translated_text}")
+                    on_log(f"⚠ 整块翻译失败，改为逐条重试 "
+                           f"[{chunk_start + 1}-{chunk_end}/{total}]: {e}")
+            out_lines = _split_translated_cue_lines(raw) if raw is not None else []
+            if raw is not None and len(out_lines) == expected_lines:
+                pos = 0
+                for idx in range(chunk_start, chunk_end):
+                    src = subtitles[idx]['text']
+                    n_lines = max(1, len([ln for ln in src.splitlines() if ln.strip()]))
+                    dst = "\n".join(out_lines[pos:pos + n_lines])
+                    pos += n_lines
+                    translated[idx]['text'] = dst
+                    report_progress(idx)
+                    if on_log:
+                        on_log(f"翻译: [{idx+1}/{total}] {src} → {dst}")
+            else:
+                if raw is not None and on_log:
+                    on_log(f"⚠ 整块译文行数不一致（原文 {expected_lines} 行 / "
+                           f"译文 {len(out_lines)} 行），改为逐条翻译 "
+                           f"[{chunk_start + 1}-{chunk_end}/{total}]")
+                for idx in range(chunk_start, chunk_end):
+                    if check_stop and check_stop():
+                        stopped = True
+                        break
+                    translate_one(idx)
 
         if stopped:
             break
-        if batch_end < total:
-            # 批次末刚好被停止时直接退出，不再进入冷却等待
+        if chunk_end >= next_delay_at and chunk_end < total:
+            # 累计翻译条数达到批大小时冷却；批次末刚好被停止则直接退出
             if check_stop and check_stop():
                 stopped = True
                 break
             if delay > 0:
                 time.sleep(delay)
+            next_delay_at = ((chunk_end // batch_size) + 1) * batch_size
 
     return {"subtitles": translated, "failed": failed, "stopped": stopped}
 
@@ -1879,7 +1990,7 @@ class CrispASRGui:
 
         ttk.Label(common_frame, text="目标语言:").grid(row=0, column=0, sticky="e", pady=2)
         ttk.Combobox(common_frame, textvariable=self.target_lang, width=14,
-                     values=["简体中文", "繁體中文", "English", "日本語", "한국어"]).grid(
+                     values=["简体中文", "繁體中文", "英语", "日语", "韩语"]).grid(
             row=0, column=1, sticky="w", pady=2)
 
         ttk.Label(common_frame, text="上下文感知(条):").grid(row=0, column=2, sticky="e", padx=(20, 0), pady=2)
