@@ -1603,9 +1603,8 @@ class CrispASRGui:
     def _build_ui(self):
         pad = {"padx": 10, "pady": 4}
 
-        # ---- 标签页：字幕转写 + 字幕翻译 + 声音克隆 ----
+        # ---- 标签页：字幕转写 + 字幕翻译 + 实时翻译 + 声音克隆 ----
         self.notebook = ttk.Notebook(self.root)
-        self.notebook.pack(fill="both", expand=True, padx=10, pady=(10, 0))
 
         tab = ttk.Frame(self.notebook)
         self.notebook.add(tab, text="字幕转写")
@@ -1620,9 +1619,10 @@ class CrispASRGui:
         self._build_trans_tab(self._scrollable(tab_trans))
 
         # ---- 实时翻译标签页（两段式：流式 ASR → 固定 Hy-MT3-1.8B 翻译） ----
+        # 也放入可滚动区域：页面内容较高，窗口较矮时预览区也能通过滚动看到
         tab_live = ttk.Frame(self.notebook)
         self.notebook.add(tab_live, text="实时翻译")
-        self._build_live_tab(tab_live)
+        self._build_live_tab(self._scrollable(tab_live))
 
         # ---- 声音克隆标签页 ----
         tab_clone = ttk.Frame(self.notebook)
@@ -1636,7 +1636,6 @@ class CrispASRGui:
 
         # ---- 运行区（按钮）----
         frm_run = ttk.Frame(self.root)
-        frm_run.pack(fill="x", padx=10, pady=6)
         self.run_btn = ttk.Button(frm_run, text="开始处理", command=self._on_run)
         self.run_btn.pack(side="left")
         self.cancel_btn = ttk.Button(frm_run, text="停止", command=self._on_cancel,
@@ -1648,7 +1647,6 @@ class CrispASRGui:
 
         # ---- 进度条（位于运行日志上方） ----
         frm_prog = ttk.Frame(self.root)
-        frm_prog.pack(fill="x", padx=10, pady=(0, 2))
         self.progress = ttk.Progressbar(frm_prog, mode="determinate")
         self.progress.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.progress_pct = tk.StringVar(value="0%")
@@ -1656,13 +1654,20 @@ class CrispASRGui:
 
         # ---- 日志 ----
         frm_log = ttk.LabelFrame(self.root, text="运行日志")
-        frm_log.pack(fill="both", expand=True, padx=10, pady=(4, 10))
         self.log_text = tk.Text(frm_log, height=7, wrap="word", state="disabled",
                                 font=("Consolas", 9))
         scroll = ttk.Scrollbar(frm_log, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=scroll.set)
         self.log_text.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
         scroll.pack(side="right", fill="y", pady=6)
+
+        # 底部控件先以 side="bottom" 从下往上 pack（日志 → 进度条 → 运行区），
+        # 最后再 pack notebook 占用剩余空间；否则 notebook 的请求高度（取最高
+        # 标签页的内容高度）超过窗口高度时，会把底部按钮挤出可见区
+        frm_log.pack(side="bottom", fill="both", expand=True, padx=10, pady=(4, 10))
+        frm_prog.pack(side="bottom", fill="x", padx=10, pady=(0, 2))
+        frm_run.pack(side="bottom", fill="x", padx=10, pady=6)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=(10, 0))
 
     def _scrollable(self, tab):
         """把标签页做成可纵向滚动的区域，返回其中的内容 Frame"""
@@ -1841,56 +1846,58 @@ class CrispASRGui:
         frm_anti = ttk.LabelFrame(parent, text="防幻觉（防止识别结果变成一串标点）")
         frm_anti.pack(fill="x", padx=10, pady=4)
 
-        ttk.Checkbutton(frm_anti, text="清理纯标点字幕",
-                        variable=self.asr_clean_punct).grid(
-            row=0, column=0, sticky="w", **pad)
-        ttk.Label(frm_anti, text="重复标点保留:").grid(row=0, column=1, sticky="e", **pad)
-        ttk.Spinbox(frm_anti, from_=1, to=5, textvariable=self.asr_max_punct_run,
-                    width=4).grid(row=0, column=2, sticky="w", **pad)
-        ttk.Checkbutton(frm_anti, text="禁用温度回退(-nf)",
-                        variable=self.asr_no_fallback).grid(
-            row=0, column=3, sticky="w", **pad)
-        ttk.Checkbutton(frm_anti, text="抑制非语音 token(-sns)",
-                        variable=self.asr_suppress_nst).grid(
-            row=0, column=4, sticky="w", **pad)
-        ttk.Checkbutton(frm_anti, text="按标点切分(-sp)",
-                        variable=self.asr_split_on_punct).grid(
-            row=0, column=5, sticky="w", **pad)
+        # 每行一个子 Frame 靠左紧凑排列（小间距 pack），避免多列 grid 把行宽撑出窗口
+        anti_r0 = ttk.Frame(frm_anti)
+        anti_r0.pack(fill="x", padx=6, pady=(4, 2))
+        ttk.Checkbutton(anti_r0, text="清理纯标点字幕",
+                        variable=self.asr_clean_punct).pack(side="left", padx=(0, 10))
+        ttk.Label(anti_r0, text="重复标点保留:").pack(side="left")
+        ttk.Spinbox(anti_r0, from_=1, to=5, textvariable=self.asr_max_punct_run,
+                    width=4).pack(side="left", padx=(2, 10))
+        ttk.Checkbutton(anti_r0, text="禁用温度回退(-nf)",
+                        variable=self.asr_no_fallback).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(anti_r0, text="抑制非语音 token(-sns)",
+                        variable=self.asr_suppress_nst).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(anti_r0, text="按标点切分(-sp)",
+                        variable=self.asr_split_on_punct).pack(side="left")
 
-        ttk.Label(frm_anti, text="最短语音(ms):").grid(row=1, column=0, sticky="e", **pad)
-        ttk.Spinbox(frm_anti, from_=0, to=5000, increment=50,
-                    textvariable=self.asr_vad_min_speech_ms, width=7).grid(
-            row=1, column=1, sticky="w", **pad)
-        ttk.Label(frm_anti, text="静音切段(ms):").grid(row=1, column=2, sticky="e", **pad)
-        ttk.Spinbox(frm_anti, from_=0, to=3000, increment=50,
-                    textvariable=self.asr_vad_min_silence_ms, width=7).grid(
-            row=1, column=3, sticky="w", **pad)
-        ttk.Label(frm_anti, text="语音补边(ms):").grid(row=1, column=4, sticky="e", **pad)
-        ttk.Spinbox(frm_anti, from_=0, to=1000, increment=10,
-                    textvariable=self.asr_vad_speech_pad_ms, width=6).grid(
-            row=1, column=5, sticky="w", **pad)
+        anti_r1 = ttk.Frame(frm_anti)
+        anti_r1.pack(fill="x", padx=6, pady=2)
+        ttk.Label(anti_r1, text="最短语音(ms):").pack(side="left")
+        ttk.Spinbox(anti_r1, from_=0, to=5000, increment=50,
+                    textvariable=self.asr_vad_min_speech_ms, width=7).pack(
+            side="left", padx=(2, 10))
+        ttk.Label(anti_r1, text="静音切段(ms):").pack(side="left")
+        ttk.Spinbox(anti_r1, from_=0, to=3000, increment=50,
+                    textvariable=self.asr_vad_min_silence_ms, width=7).pack(
+            side="left", padx=(2, 10))
+        ttk.Label(anti_r1, text="语音补边(ms):").pack(side="left")
+        ttk.Spinbox(anti_r1, from_=0, to=1000, increment=10,
+                    textvariable=self.asr_vad_speech_pad_ms, width=6).pack(
+            side="left", padx=(2, 10))
+        ttk.Label(anti_r1, text="最长语音段(秒):").pack(side="left")
+        ttk.Spinbox(anti_r1, from_=2, to=120, increment=1,
+                    textvariable=self.asr_vad_max_speech_s, width=5).pack(
+            side="left", padx=(2, 0))
 
-        # 长台词控制：VAD 段硬上限 + 单条字幕字符数上限
-        ttk.Label(frm_anti, text="最长语音段(秒):").grid(row=1, column=6, sticky="e", **pad)
-        ttk.Spinbox(frm_anti, from_=2, to=120, increment=1,
-                    textvariable=self.asr_vad_max_speech_s, width=5).grid(
-            row=1, column=7, sticky="w", **pad)
-        ttk.Label(frm_anti, text="单条最大字数:").grid(row=1, column=8, sticky="e", **pad)
-        ttk.Spinbox(frm_anti, from_=0, to=200, increment=5,
-                    textvariable=self.asr_max_segment_len, width=5).grid(
-            row=1, column=9, sticky="w", **pad)
+        anti_r2 = ttk.Frame(frm_anti)
+        anti_r2.pack(fill="x", padx=6, pady=2)
+        ttk.Label(anti_r2, text="单条最大字数:").pack(side="left")
+        ttk.Spinbox(anti_r2, from_=0, to=200, increment=5,
+                    textvariable=self.asr_max_segment_len, width=5).pack(
+            side="left", padx=(2, 10))
+        ttk.Label(anti_r2, text="跨块去重:").pack(side="left")
+        ttk.Combobox(anti_r2, textvariable=self.asr_lcs_dedup, width=6,
+                     state="readonly", values=["on", "off", "auto"]).pack(
+            side="left", padx=(2, 10))
+        ttk.Label(anti_r2, text="最小重复长度:").pack(side="left")
+        ttk.Spinbox(anti_r2, from_=1, to=20,
+                    textvariable=self.asr_lcs_min_length, width=5).pack(
+            side="left", padx=(2, 0))
 
-        ttk.Label(frm_anti, text="跨块去重:").grid(row=2, column=0, sticky="e", **pad)
-        ttk.Combobox(frm_anti, textvariable=self.asr_lcs_dedup, width=6,
-                     state="readonly", values=["on", "off", "auto"]).grid(
-            row=2, column=1, sticky="w", **pad)
-        ttk.Label(frm_anti, text="最小重复长度:").grid(row=2, column=2, sticky="e", **pad)
-        ttk.Spinbox(frm_anti, from_=1, to=20,
-                    textvariable=self.asr_lcs_min_length, width=5).grid(
-            row=2, column=3, sticky="w", **pad)
         ttk.Label(frm_anti, foreground="gray",
                   text="→ 静音/噪声段被模型「脑补」成标点串时，靠 VAD 过滤 + 去重 + 清理三道防线兜住"
-                  ).grid(row=2, column=4, columnspan=2, sticky="w", **pad)
+                  ).pack(anchor="w", padx=6, pady=(2, 4))
 
         # ---- 转写后处理 ----
         frm_post = ttk.LabelFrame(parent, text="转写后处理")
