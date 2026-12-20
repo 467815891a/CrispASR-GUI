@@ -176,15 +176,17 @@ DEFAULT_CONFIG = {
 # ---------------------------------------------------------------------------
 # 翻译提示词与采样参数
 #
-# 提示词结构参照腾讯混元 Hy-MT3 官方指令格式（模型卡「Hy-MT3 翻译任务指令示例」：
-# Default Translation + Structured Data 2 带背景信息版本），并针对字幕场景补充了
-# 「只输出译文」「按行对应、保持行数」「术语与背景一致」等约束。
-# 指令保持精简：Hy-MT3 是专用翻译模型，冗长的附加规则反而会干扰其遵循度。
+# 提示词结构严格遵循腾讯混元 Hy-MT3 官方指令格式（模型卡「Hy-MT3 翻译任务指令
+# 示例」：Default Translation + Structured Data 2 带背景信息版本），只保留字幕
+# 场景必需的「只输出译文」与「按行对应」两条约束。
+# 注意：规则句里不能出现「【待翻译文本】」等正文标记，否则 1.8B 小模型会把规则句
+# 当成待翻译正文输出（实测无背景时会整段复读规则的译文）；指令也须精简，冗长的
+# 附加规则反而会干扰其遵循度。
 #
 # 可用占位符：
 #   {background_section}  背景信息整块（无上下文时为空串）
 #   {background}          背景信息正文
-#   {bg_clause}          「请结合上述背景信息，」等衔接语（无上下文时为空串）
+#   {bg_clause}          「请结合背景信息，」等衔接语（无上下文时为空串）
 #   {text}               待翻译文本
 #   {target_lang}        目标语言
 #   {source_clause}      「（源语言：日语）」等说明（未知源语言时为空串）
@@ -192,11 +194,8 @@ DEFAULT_CONFIG = {
 DEFAULT_TRANSLATE_PROMPT = (
     "{background_section}"
     "{bg_clause}将以下文本逐行翻译为{target_lang}{source_clause}，"
-    "注意只需要输出译文本身，不要额外解释，不要输出原文或复述背景信息。\n"
-    "【待翻译文本】按行给出时，原文有几行，译文就输出几行，逐行对应，"
-    "不要合并或拆分行；同一人名、术语、称谓与背景信息保持一致；"
-    "译文自然简洁，符合字幕表达习惯。\n"
-    "\n"
+    "注意只需要输出翻译后的结果，不要额外解释。\n"
+    "原文有几行译文就输出几行，逐行对应，不要合并或拆分行。\n"
     "【待翻译文本】\n"
     "{text}"
 )
@@ -859,7 +858,7 @@ def build_translate_prompt(text: str, background: str, target_lang: str,
     """
     tpl = (template or "").strip() or DEFAULT_TRANSLATE_PROMPT
     has_bg = bool((background or "").strip())
-    bg_clause = "请结合上述背景信息，" if has_bg else ""
+    bg_clause = "请结合背景信息，" if has_bg else ""
     source_clause = f"（源语言：{source_lang}）" if source_lang else ""
     background_section = f"【背景信息】\n{background}\n\n" if has_bg else ""
     return _safe_format(
@@ -873,6 +872,36 @@ def build_translate_prompt(text: str, background: str, target_lang: str,
     )
 
 
+def build_minimal_translate_prompt(text: str, target_lang: str, source_lang: str = "") -> str:
+    """最简翻译提示词（Hy-MT3 官方默认格式），仅在主提示词触发「提示词复读」时兜底重试"""
+    source_clause = f"（源语言：{source_lang}）" if source_lang else ""
+    return (f"将以下文本翻译为{target_lang}{source_clause}，"
+            f"注意只需要输出翻译后的结果，不要额外解释：\n\n{text}")
+
+
+# 提示词复读检测：模型把提示词里的规则句当成待翻译文本时，译文会同时命中多条规则特征
+# （如「不要合并或拆分」+「字幕表达习惯」）。原文本身含这些词时不判定，避免误伤。
+_TRANSLATE_LEAK_HINTS = (
+    ("待翻译文本", "待翻譯文本"),
+    ("不要额外解释", "不要额外解釋", "只需要输出翻译", "only output the translated result"),
+    ("不要合并或拆分", "不要合併或拆分", "without merging or splitting", "do not merge or split"),
+    ("逐行对应", "逐行對應", "原文有几行", "line by line"),
+    ("字幕表达习惯", "字幕表達習慣", "subtitle expression", "subtitle conventions"),
+    ("背景信息保持一致", "background information remain"),
+)
+
+
+def is_prompt_leak_output(output: str, source_text: str = "") -> bool:
+    """译文是否疑似复读了提示词规则句而非翻译原文（至少命中两组规则特征）"""
+    out = (output or "").lower()
+    src = (source_text or "").lower()
+    hits = 0
+    for group in _TRANSLATE_LEAK_HINTS:
+        if any(h in out for h in group) and not any(h in src for h in group):
+            hits += 1
+    return hits >= 2
+
+
 def translate_text(text: str, base_url: str, model: str, api_key: str = "not-needed",
                    background_text: str = "", target_lang: str = "简体中文",
                    max_retries: int = 3, prompt_template: str = "",
@@ -881,9 +910,10 @@ def translate_text(text: str, base_url: str, model: str, api_key: str = "not-nee
     """调用 OpenAI 兼容 /v1/chat/completions 翻译单段文本
 
     api_key 非空且非 "not-needed" 时以 Authorization: Bearer 发送；
-    重试耗尽仍失败抛 RuntimeError；模型连续返回空内容时告警并退回原文。"""
+    重试耗尽仍失败抛 RuntimeError；模型连续返回空内容或复读提示词时告警并退回原文。"""
     user_message = build_translate_prompt(text, background_text, target_lang,
                                           source_lang, prompt_template)
+    fallback_message = build_minimal_translate_prompt(text, target_lang, source_lang)
     params = dict(sampling if sampling is not None else TRANSLATE_SAMPLING_LOCAL)
     payload = {
         "model": model,
@@ -893,7 +923,8 @@ def translate_text(text: str, base_url: str, model: str, api_key: str = "not-nee
     payload.update(params)
 
     headers = _auth_headers(api_key)
-    last_err = None        # None = 最后一次尝试是「模型返回空内容」而非请求异常
+    last_err = None        # None = 最后一次尝试是「返回空内容/复读提示词」而非请求异常
+    leaked = False
     for attempt in range(1, max_retries + 1):
         try:
             resp = _http_post_json(f"{base_url}/chat/completions", payload,
@@ -901,9 +932,17 @@ def translate_text(text: str, base_url: str, model: str, api_key: str = "not-nee
             choice = resp["choices"][0]
             content = (choice.get("message") or {}).get("content") or ""
             content = clean_translation_output(content, text)
-            if content:
+            if content and not is_prompt_leak_output(content, text):
                 return content
             last_err = None
+            if content:
+                # 模型把提示词规则句当成待翻译文本：改用最小提示词重试
+                leaked = True
+                payload["messages"] = [{"role": "user", "content": fallback_message}]
+                if on_log:
+                    on_log(f"⚠ 模型输出疑似复读提示词，改用最小提示词重试: {text}")
+            else:
+                leaked = False
         except Exception as e:
             last_err = e
         if attempt < max_retries:
@@ -911,7 +950,10 @@ def translate_text(text: str, base_url: str, model: str, api_key: str = "not-nee
 
     if last_err is None:
         if on_log:
-            on_log(f"⚠ 模型返回空内容，保留原文: {text}")
+            if leaked:
+                on_log(f"⚠ 模型仍复读提示词，保留原文: {text}")
+            else:
+                on_log(f"⚠ 模型返回空内容，保留原文: {text}")
         return text
     raise RuntimeError(f"翻译出错（重试 {max_retries} 次后仍失败）: {last_err}")
 
