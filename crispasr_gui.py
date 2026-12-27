@@ -8,6 +8,7 @@ crispasr 图形界面 (tkinter)
 - 「字幕转写」可选：识别完成后自动翻译字幕（生成 .zh.srt）
 - 「字幕翻译」选项卡：批量添加 SRT 字幕，用大模型翻译（本地 crispasr 翻译服务 / 远程 API，OpenAI 兼容）
 - 「实时翻译」选项卡：两段式实时管线（crispasr 麦克风流式 ASR → 固定 Hy-MT3-1.8B 翻译），支持选择麦克风，双栏实时预览原文与译文
+- 「电影配音」选项卡：一条流水线完成 音频提取 → 人声分离 → 字幕转写 → 字幕翻译 → 克隆配音 → 混音封装
 - 字幕转写的任务列表也支持 .srt 字幕文件：按「仅翻译」处理（不识别），直接生成 .zh.srt
 """
 
@@ -25,6 +26,17 @@ import queue
 import urllib.request
 import urllib.error
 import urllib.parse
+import array
+import hashlib
+import io
+import math
+import wave
+import concurrent.futures
+
+try:
+    import audioop   # Python 3.13 已移除；存在时用 C 实现加速 PCM 混音
+except Exception:
+    audioop = None
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, font as tkfont, simpledialog
@@ -95,6 +107,77 @@ LIVE_TRANSLATE_TARGETS = [
     ("英文", "英语"),
     ("日文", "日语"),
 ]
+
+# 电影配音：翻译目标语言显示名 → TTS 语言代码（qwen3-tts：-tl / 请求里的 language）
+DUB_TARGET_LANG_CODES = {
+    "简体中文": "zh", "繁體中文": "zh",
+    "英语": "en", "日语": "ja", "韩语": "ko",
+    "法语": "fr", "德语": "de", "西班牙语": "es",
+    "葡萄牙语": "pt", "意大利语": "it", "俄语": "ru", "粤语": "yue",
+}
+# 电影配音：TTS 输出固定 24kHz 单声道
+DUB_TTS_RATE = 24000
+# 配音时间轴保护间隙：每句最多占用到下一句开始前 80ms
+DUB_CUE_GAP_S = 0.08
+# 逐句原声参考：裁剪参考片段的补边/最短有效语音（秒）/最长参考时长（秒）
+DUB_CUE_REF_PAD_S = 0.12
+DUB_CUE_REF_MIN_S = 1.5
+DUB_CUE_REF_MAX_S = 10.0
+
+# 电影配音 TTS 后端注册表
+DUB_TTS_BACKENDS = {
+    "indextts": {
+        "id": "indextts",
+        "label": "IndexTTS-1.5（中/英 · 推荐）",
+        "cli": "indextts",
+        "needs_ref_text": False,
+        "target_langs": {"简体中文", "繁體中文", "英语"},
+        "default_device": "GPU (Vulkan)",
+        "model_group": "indextts",
+        "hint": "中/英零样本克隆 + BigVGAN 声码器；原始人声可跨语种参考；日/韩目标请改用 Qwen3-TTS",
+    },
+    "qwen3-tts": {
+        "id": "qwen3-tts",
+        "label": "Qwen3-TTS（多语言 · 克隆）",
+        "cli": "qwen3-tts",
+        "needs_ref_text": True,
+        "target_langs": None,
+        "default_device": "CPU",
+        "model_group": "clone",
+        "hint": "多语言克隆；逐句原声参考需要与原句对应的参考文本（来自 ASR 原文）",
+    },
+}
+DUB_TTS_DEVICE_OPTIONS = ["自动", "CPU", "GPU (Vulkan)"]
+DUB_REF_MODE_OPTIONS = [
+    ("逐句原声参考（保留原句语气，较慢）", "cue"),
+    ("角色固定参考（快，语气偏平稳）", "speaker"),
+]
+
+
+def dub_output_paths(out_video_path: str) -> dict:
+    """根据输出视频路径推导所有产物/中间目录（全部放在输出目录，不写输入目录）。
+    例如 D:/SSIS-586.dub.mp4 → D:/SSIS-586.dubwork、D:/SSIS-586.source.srt、
+    D:/SSIS-586.dub.srt、D:/SSIS-586.dub.m4a。"""
+    out_abs = os.path.abspath(out_video_path)
+    out_dir = os.path.dirname(out_abs) or "."
+    stem = os.path.splitext(os.path.basename(out_abs))[0]
+    base = stem[:-4] if stem.lower().endswith(".dub") else stem
+    prefix = os.path.join(out_dir, base)
+    return {
+        "video": out_abs,
+        "dir": out_dir,
+        "work_dir": prefix + ".dubwork",
+        "source_srt": prefix + ".source.srt",
+        "target_srt": prefix + ".dub.srt",
+        "audio": prefix + ".dub.m4a",
+    }
+
+
+def dub_tts_backend_spec(label: str) -> dict:
+    for spec in DUB_TTS_BACKENDS.values():
+        if spec["label"] == label:
+            return spec
+    return DUB_TTS_BACKENDS["indextts"]
 # 本地翻译默认 / 实时翻译固定使用的翻译模型（按文件名匹配）
 TRANSLATE_MODEL_KEY = "hy-mt3-1.8b"
 TRANSLATE_MODEL_LABEL = "Hy-MT3-1.8B"
@@ -164,6 +247,26 @@ DEFAULT_CONFIG = {
     "clone_output_path": "",
     "clone_target_lang": "",
     "clone_source_lang": "",
+    # 电影配音流水线（人声分离 → 字幕转写 → 字幕翻译 → 克隆配音 → 混音封装）
+    "dub_video_path": "",
+    "dub_output_path": "",
+    "dub_sep_model": "",
+    "dub_clone_model": "",
+    "dub_indextts_model": "",
+    "dub_tts_backend": "IndexTTS-1.5（中/英 · 推荐）",
+    "dub_tts_device": "自动",
+    "dub_ref_mode": "逐句原声参考（保留原句语气，较慢）",
+    "dub_out_source_srt": True,
+    "dub_out_target_srt": True,
+    "dub_out_audio": True,
+    "dub_out_video": True,
+    "dub_voice_path": "",
+    "dub_ref_text": "",
+    "dub_max_speed": 1.5,        # 每句超出时间窗时允许的最大语速倍率（atempo）
+    "dub_voice_gain": 100.0,     # 配音人声音量 %
+    "dub_bg_volume": 60.0,       # 分离后的背景（配乐/音效）音量 %
+    "dub_duck": True,            # 人声出现时自动压低背景（侧链压缩）
+    "dub_reuse": False,          # 复用工作目录中已有的分离结果 / 字幕 / 逐句 TTS
     # 外部 crispasr.exe 路径（空 = 使用本目录下的 crispasr.exe）
     "crispasr_exe_path": "",
     # ffmpeg.exe 路径（空 = 自动在 PATH 中查找；PATH 找不到时使用这里手动选择的路径）
@@ -271,21 +374,41 @@ def is_translate_model(filename: str) -> bool:
     return "hy-mt" in filename.lower()
 
 
+def is_separate_model(filename: str) -> bool:
+    """人声/音源分离模型（htdemucs / roformer / scnet 等），不参与 ASR 主模型分类"""
+    name = os.path.basename(filename).lower()
+    return any(k in name for k in (
+        "htdemucs", "demucs", "roformer", "scnet", "voice-isolator",
+        "mtsidon", "mt-sidon"))
+
+
 def scan_models():
-    """返回 (主模型列表, 对齐器列表)，排除 VAD/TTS/翻译模型"""
+    """返回 (主模型列表, 对齐器列表)，排除 VAD/TTS/翻译/分离模型"""
     mains, aligners = [], []
     if not os.path.isdir(MODELS_DIR):
         return mains, aligners
     for fn in sorted(os.listdir(MODELS_DIR)):
         if not fn.lower().endswith(".gguf"):
             continue
-        if is_vad_model(fn) or is_tts_model(fn) or is_translate_model(fn):
+        if (is_vad_model(fn) or is_tts_model(fn) or is_translate_model(fn)
+                or is_separate_model(fn)):
             continue
         if is_aligner_model(fn):
             aligners.append(fn)
         else:
             mains.append(fn)
     return mains, aligners
+
+
+def scan_separate_models():
+    """扫描 models 目录中的人声分离模型（htdemucs / roformer 等）"""
+    files = []
+    if not os.path.isdir(MODELS_DIR):
+        return files
+    for fn in sorted(os.listdir(MODELS_DIR)):
+        if fn.lower().endswith(".gguf") and is_separate_model(fn):
+            files.append(fn)
+    return files
 
 
 def scan_clone_models():
@@ -302,6 +425,47 @@ def scan_clone_models():
         if "qwen3-tts" in low and "tokenizer" not in low and "voice" not in low:
             files.append(fn)
     return files
+
+
+def is_indextts_gpt_model(path: str) -> bool:
+    low = os.path.basename(path).lower()
+    return "indextts" in low and "bigvgan" not in low and low.endswith(".gguf")
+
+
+def is_indextts_bigvgan_model(path: str) -> bool:
+    low = os.path.basename(path).lower()
+    return "indextts" in low and "bigvgan" in low and low.endswith(".gguf")
+
+
+def scan_indextts_models():
+    """扫描 models 目录中的 IndexTTS GPT 模型（排除 BigVGAN 声码器）"""
+    files = []
+    if not os.path.isdir(MODELS_DIR):
+        return files
+    for fn in sorted(os.listdir(MODELS_DIR)):
+        if fn.lower().endswith(".gguf") and is_indextts_gpt_model(fn):
+            files.append(fn)
+    return files
+
+
+def resolve_indextts_codec(gpt_path: str = "", extra_paths=None) -> str:
+    """查找 IndexTTS 的 BigVGAN 声码器：优先 GPT 模型同目录，其次 models 目录/外部导入"""
+    if gpt_path:
+        d = os.path.dirname(os.path.abspath(gpt_path))
+        if os.path.isdir(d):
+            for fn in sorted(os.listdir(d)):
+                p = os.path.join(d, fn)
+                if is_indextts_bigvgan_model(p) and os.path.isfile(p):
+                    return os.path.abspath(p)
+    if os.path.isdir(MODELS_DIR):
+        for fn in sorted(os.listdir(MODELS_DIR)):
+            p = os.path.join(MODELS_DIR, fn)
+            if is_indextts_bigvgan_model(p) and os.path.isfile(p):
+                return os.path.abspath(p)
+    for p in extra_paths or []:
+        if is_indextts_bigvgan_model(p) and os.path.isfile(p):
+            return os.path.abspath(p)
+    return ""
 
 
 def clone_lang_code(label: str) -> str:
@@ -327,7 +491,7 @@ def scan_vad_models():
 
 
 def classify_model_file(filename: str) -> str:
-    """按文件名判断模型用途：vad / tts / aligner / asr"""
+    """按文件名判断模型用途：vad / tts / translate / separate / aligner / asr"""
     name = filename.lower()
     if is_vad_model(name):
         return "vad"
@@ -335,6 +499,8 @@ def classify_model_file(filename: str) -> str:
         return "tts"
     if is_translate_model(name):
         return "translate"
+    if is_separate_model(name):
+        return "separate"
     if is_aligner_model(name):
         return "aligner"
     return "asr"
@@ -348,7 +514,8 @@ def is_clone_talker(path: str) -> bool:
 
 def collect_model_lists(extra_paths=None):
     """扫描 models 目录并合并外部导入的模型，按用途分组。
-    返回 {"asr": [(显示名, 绝对路径), ...], "aligner": [...], "vad": [...], "clone": [...]}；
+    返回 {"asr": [...], "aligner": [...], "vad": [...], "clone": [...],
+          "indextts": [...], "separate": [...]}；
     外部模型与 models 目录内的文件同名时，显示名改用完整路径以示区分。"""
     entries = []
     if os.path.isdir(MODELS_DIR):
@@ -367,17 +534,22 @@ def collect_model_lists(extra_paths=None):
         names.add(disp.lower())
         entries.append((disp, p))
 
-    groups = {"asr": [], "aligner": [], "vad": [], "clone": []}
+    groups = {"asr": [], "aligner": [], "vad": [], "clone": [],
+              "indextts": [], "separate": []}
     for disp, p in entries:
         cat = classify_model_file(os.path.basename(p))
         if cat == "vad":
             groups["vad"].append((disp, p))
         elif cat == "aligner":
             groups["aligner"].append((disp, p))
+        elif cat == "separate":
+            groups["separate"].append((disp, p))
         elif cat == "tts":
             if is_clone_talker(p):
                 groups["clone"].append((disp, p))
-            # tokenizer / voice 等伴随文件由 crispasr 自动发现，不进下拉框
+            elif is_indextts_gpt_model(p):
+                groups["indextts"].append((disp, p))
+            # tokenizer / voice / bigvgan 等伴随文件由 crispasr 自动发现，不进下拉框
         elif cat == "translate":
             continue                 # 翻译模型不进入 ASR 下拉框
         else:
@@ -545,6 +717,13 @@ MODEL_CATALOG = [
     _cat("vad", "Whisper VAD (q4_k)", "cstr/whisper-vad-encdec-asmr-GGUF",
          "whisper-vad-asmr-q4_k.gguf", 25, "实验性"),
     # ---- TTS / 声音克隆 ----
+    _cat("tts", "IndexTTS-1.5 GPT (q8_0)", "cstr/indextts-1.5-GGUF",
+         "indextts-gpt-q8_0.gguf", 612.2,
+         "中/英零样本克隆，推荐；必须搭配下方 BigVGAN 声码器"),
+    _cat("tts", "IndexTTS-1.5 GPT (q4_k)", "cstr/indextts-1.5-GGUF",
+         "indextts-gpt-q4_k.gguf", 346.2, "体积更小；必须搭配 BigVGAN 声码器"),
+    _cat("tts", "IndexTTS-1.5 BigVGAN 声码器", "cstr/indextts-1.5-GGUF",
+         "indextts-bigvgan.gguf", 255.7, "IndexTTS 必需的伴随声码器"),
     _cat("tts", "Qwen3-TTS 0.6B Base 12Hz (q8_0)", "cstr/qwen3-tts-0.6b-base-GGUF",
          "qwen3-tts-12hz-0.6b-base-q8_0.gguf", 986, "声音克隆 talker，推荐；需搭配 12Hz tokenizer"),
     _cat("tts", "Qwen3-TTS 0.6B Base 12Hz (q4_k)", "cstr/qwen3-tts-0.6b-base-GGUF",
@@ -554,6 +733,21 @@ MODEL_CATALOG = [
          "qwen3-tts-tokenizer-12hz-q8_0.gguf", 291, "Qwen3-TTS 必需的伴随模型"),
     _cat("tokenizer", "Qwen3-TTS Tokenizer 12Hz (f16)", "cstr/qwen3-tts-tokenizer-12hz-GGUF",
          "qwen3-tts-tokenizer-12hz.gguf", 359, "Qwen3-TTS 必需的伴随模型"),
+    # ---- 人声分离模型（电影配音：分离人声与配乐/音效） ----
+    _cat("separate", "HTDemucs (q8_0)", "cstr/htdemucs-GGUF",
+         "htdemucs-q8_0.gguf", 52.3, "人声/鼓/贝斯/其他 4 轨，电影配音默认；Vulkan GPU 约 0.6× 实时"),
+    _cat("separate", "HTDemucs (f16)", "cstr/htdemucs-GGUF",
+         "htdemucs-f16.gguf", 80.4, "全精度权重，质量略好、体积更大"),
+    _cat("separate", "Mel-Band-RoFormer 人声 (f16)", "cstr/mel-band-roformer-vocals-GGUF",
+         "mel-band-roformer-vocals-f16.gguf", 435.8, "人声/伴奏 2 轨，人声分离质量更高，体积较大"),
+    _cat("separate", "Mini-BS-RoFormer (q8_0)", "cstr/mini-bs-roformer-GGUF",
+         "mini-bs-roformer-q8_0.gguf", 50.2, "轻量 4 轨人声分离"),
+    _cat("separate", "Voice Isolator v1 (q8_0)", "cstr/inworld-voice-isolator-GGUF",
+         "voice-isolator-q8_0.gguf", 108.9,
+         "电影/噪声前景人声提取（voice/background 两轨，48kHz 单声道，Apache-2.0）；对白更干净"),
+    _cat("separate", "Voice Isolator v1 (f16)", "cstr/inworld-voice-isolator-GGUF",
+         "voice-isolator-f16.gguf", 123.1,
+         "全精度权重；注意：v0.8.61 实测 Vulkan 下输出全零静音，只能用 CPU；建议改用 q8_0"),
     # ---- 翻译模型（本地翻译 / 实时翻译，crispasr --server --chat-model） ----
     _cat("translate", "Hy-MT3 1.8B (Q4_K_M)", "tencent/Hy-MT3-1.8B-GGUF",
          "Hy-MT3-1.8B-Q4_K_M.gguf", 1286, "本地 / 实时翻译默认模型，体积适中，推荐"),
@@ -771,7 +965,8 @@ def start_crispasr_chat_server(exe_path: str, model_path: str, port: int,
     raise TimeoutError("crispasr 翻译服务启动超时（180秒）")
 
 
-def stop_translate_server(proc: subprocess.Popen, on_log=None):
+def stop_translate_server(proc: subprocess.Popen, on_log=None,
+                          label: str = "crispasr 翻译服务"):
     if proc is None or proc.poll() is not None:
         return
     try:
@@ -782,10 +977,10 @@ def stop_translate_server(proc: subprocess.Popen, on_log=None):
             proc.kill()
             proc.wait(timeout=3)
         if on_log:
-            on_log("crispasr 翻译服务已停止")
+            on_log(f"{label}已停止")
     except Exception as e:
         if on_log:
-            on_log(f"停止 crispasr 翻译服务时出错: {e}")
+            on_log(f"停止 {label} 时出错: {e}")
 
 
 def _http_post_json(url: str, payload: dict, timeout: float = 300.0,
@@ -1519,11 +1714,539 @@ def translate_subtitles(subtitles, model: str, base_url: str, api_key: str,
 
 
 # ---------------------------------------------------------------------------
+# 电影配音：工具函数（人声分离 / 克隆 TTS 服务 / 逐句音频处理 / 混音封装）
+# ---------------------------------------------------------------------------
+_SPEAKER_PREFIX_RE = re.compile(
+    r'^\s*(?:[\(\[（【]\s*(?:speaker|spk|说话人|讲话人)\s*[-_#]?\s*\d+\s*'
+    r'[\)\]）】]\s*[:：]?\s*)', re.IGNORECASE)
+
+# 目标/源语言代码 → 容器音轨语言标签（ISO 639-2）
+DUB_LANG_ISO = {
+    "zh": "zho", "yue": "yue", "en": "eng", "ja": "jpn", "ko": "kor",
+    "fr": "fra", "de": "deu", "es": "spa", "pt": "por", "it": "ita",
+    "ru": "rus", "nl": "nld", "ar": "ara", "hi": "hin",
+}
+
+
+def strip_speaker_prefix(text: str) -> str:
+    """去掉字幕行首的说话人前缀：如 (speaker 0)、(Speaker 1):、[说话人 2] 等"""
+    if not text:
+        return ""
+    lines = []
+    for raw in text.splitlines():
+        ln = raw
+        while True:
+            new = _SPEAKER_PREFIX_RE.sub("", ln, count=1)
+            if new == ln:
+                break
+            ln = new
+        ln = ln.strip()
+        if ln:
+            lines.append(ln)
+    return "\n".join(lines)
+
+
+def clean_srt_speaker_prefixes(srt_path: str) -> int:
+    """就地清理 SRT 中所有说话人前缀，返回修改条数（SRT 产物不保留说话人前缀）"""
+    try:
+        subs = parse_srt(srt_path)
+    except Exception:
+        return 0
+    if not subs:
+        return 0
+    changed = 0
+    for sub in subs:
+        old = sub.get("text", "")
+        new = strip_speaker_prefix(old)
+        if new != old:
+            sub["text"] = new
+            changed += 1
+    if changed:
+        subs = [s for s in subs if (s.get("text") or "").strip()]
+        for i, s in enumerate(subs, 1):
+            s["id"] = str(i)
+        write_srt(subs, srt_path)
+    return changed
+
+
+def strip_dub_text(text: str) -> str:
+    """字幕文本 → 适合 TTS 的纯文本（去说话人前缀/HTML/ASS 标签、合并换行、丢弃不可读内容）"""
+    if not text:
+        return ""
+    t = strip_speaker_prefix(text)
+    t = re.sub(r'<[^>]+>', '', t)
+    t = re.sub(r'\{\\[^}]*\}', '', t)
+    t = " ".join(ln.strip() for ln in t.splitlines() if ln.strip())
+    t = re.sub(r'[ \t]+', ' ', t).strip()
+    return t if has_readable_text(t) else ""
+
+
+def _wav_to_pcm_mono(data: bytes):
+    """WAV 字节 → (16-bit PCM 单声道字节, 采样率)"""
+    with wave.open(io.BytesIO(data), "rb") as w:
+        ch = w.getnchannels()
+        sw = w.getsampwidth()
+        sr = w.getframerate()
+        raw = w.readframes(w.getnframes())
+    if sw != 2:
+        raise ValueError(f"仅支持 16-bit WAV，实际位宽 {sw * 8}-bit")
+    if ch > 1:
+        arr = array.array("h")
+        arr.frombytes(raw[:len(raw) // 2 * 2])
+        if sys.byteorder == "big":
+            arr.byteswap()
+        frames = len(arr) // ch
+        mono = array.array("h", [0]) * frames
+        for i in range(frames):
+            base = i * ch
+            mono[i] = int(sum(arr[base:base + ch]) / ch)
+        if sys.byteorder == "big":
+            mono.byteswap()
+        raw = mono.tobytes()
+    return raw, sr
+
+
+def _trim_silence_pcm(pcm: bytes, sr: int, threshold: int = 180,
+                      pad_ms: int = 10) -> bytes:
+    """裁剪 PCM s16le 单声道首尾静音（低于阈值的部分）"""
+    arr = array.array("h")
+    arr.frombytes(pcm[:len(pcm) // 2 * 2])
+    big = sys.byteorder == "big"
+    if big:
+        arr.byteswap()
+    n = len(arr)
+    first = 0
+    while first < n and -threshold <= arr[first] <= threshold:
+        first += 1
+    if first >= n:
+        return b""
+    last = n - 1
+    while last > first and -threshold <= arr[last] <= threshold:
+        last -= 1
+    pad = int(sr * pad_ms / 1000)
+    start = max(0, first - pad)
+    end = min(n, last + 1 + pad)
+    out = arr[start:end]
+    if big:
+        out.byteswap()
+    return out.tobytes()
+
+
+def _write_wav_pcm(path: str, pcm: bytes, sr: int = DUB_TTS_RATE,
+                   channels: int = 1):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm)
+
+
+def _scale_pcm_int16(pcm: bytes, gain: float) -> bytes:
+    """PCM s16le 乘增益（自动限幅到 int16）"""
+    if abs(gain - 1.0) < 1e-6:
+        return pcm
+    if audioop is not None:
+        return audioop.mul(pcm, 2, gain)
+    arr = array.array("h")
+    arr.frombytes(pcm[:len(pcm) // 2 * 2])
+    big = sys.byteorder == "big"
+    if big:
+        arr.byteswap()
+    for i, v in enumerate(arr):
+        nv = int(v * gain)
+        arr[i] = 32767 if nv > 32767 else (-32768 if nv < -32768 else nv)
+    if big:
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def _fade_pcm_edges(pcm: bytes, sr: int, fade_ms: int = 5) -> bytes:
+    """句首/句尾做短淡入淡出，避免拼接/叠加产生爆音"""
+    if len(pcm) < 8:
+        return pcm
+    arr = array.array("h")
+    arr.frombytes(pcm[:len(pcm) // 2 * 2])
+    big = sys.byteorder == "big"
+    if big:
+        arr.byteswap()
+    n = len(arr)
+    fade = min(n // 4, max(1, int(sr * fade_ms / 1000)))
+    for i in range(fade):
+        f = (i + 1) / fade
+        arr[i] = int(arr[i] * f)
+        arr[n - 1 - i] = int(arr[n - 1 - i] * f)
+    if big:
+        arr.byteswap()
+    return arr.tobytes()
+
+
+def _mix_pcm_into(master: bytearray, offset_bytes: int, pcm: bytes):
+    """把 pcm 叠加到 master 的 offset 处（越界自动裁剪，溢出自动限幅）"""
+    off = offset_bytes & ~1
+    if off >= len(master) or not pcm:
+        return
+    end = min(len(master), off + len(pcm))
+    chunk = pcm[:end - off]
+    chunk = chunk[:len(chunk) // 2 * 2]
+    if not chunk:
+        return
+    end = off + len(chunk)
+    if audioop is not None:
+        master[off:end] = audioop.add(bytes(master[off:end]), chunk, 2)
+        return
+    a = array.array("h")
+    a.frombytes(bytes(master[off:end]))
+    b = array.array("h")
+    b.frombytes(chunk)
+    big = sys.byteorder == "big"
+    if big:
+        a.byteswap()
+        b.byteswap()
+    for i in range(len(b)):
+        v = a[i] + b[i]
+        a[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+    if big:
+        a.byteswap()
+    master[off:end] = a.tobytes()
+
+
+def probe_media_duration(ffmpeg_path: str, path: str) -> float:
+    """用 ffprobe 读取媒体容器时长（秒）；失败返回 0"""
+    ffprobe = resolve_ffprobe(ffmpeg_path)
+    if not ffprobe:
+        return 0.0
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=120)
+        return max(0.0, float((proc.stdout or b"").decode("utf-8", "replace").strip() or 0))
+    except Exception:
+        return 0.0
+
+
+def wav_is_effectively_silent(path: str) -> bool:
+    """抽样检查 WAV 是否全零/接近静音（用于发现分离输出为空的情况）"""
+    try:
+        with wave.open(path, "rb") as w:
+            sr = w.getframerate()
+            n = w.getnframes()
+            sw = w.getsampwidth()
+            if n <= 0:
+                return True
+            if sw != 2:
+                return False
+            positions = sorted(set([
+                0, n // 4, n // 2, (3 * n) // 4, max(0, n - min(n, sr * 2)),
+            ]))
+            for pos in positions:
+                w.setpos(max(0, min(n - 1, pos)))
+                frames = min(sr * 2, n - pos)
+                if frames <= 0:
+                    continue
+                raw = w.readframes(frames)
+                arr = array.array("h")
+                arr.frombytes(raw[:len(raw) // 2 * 2])
+                if not arr:
+                    continue
+                if sys.byteorder == "big":
+                    arr.byteswap()
+                if max(abs(min(arr)), abs(max(arr))) > 8:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def count_audio_streams(ffmpeg_path: str, path: str) -> int:
+    """用 ffprobe 统计文件中的音频流数量；失败返回 0"""
+    ffprobe = resolve_ffprobe(ffmpeg_path)
+    if not ffprobe:
+        return 0
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=index", "-of", "csv=p=0", path],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=120)
+        return len([ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines()
+                    if ln.strip()])
+    except Exception:
+        return 0
+
+
+def start_crispasr_tts_server(exe_path: str, model_path: str, voice_dir: str,
+                              port: int, backend: str = "qwen3-tts",
+                              device: str = "cpu", codec_model: str = "",
+                              cache_dir: str = "", voice_path: str = "",
+                              env_extra: dict | None = None,
+                              on_log=None) -> subprocess.Popen:
+    """启动 crispasr 克隆 TTS 服务（--server --backend <backend> --voice-dir）。
+
+    device: "cpu" → --no-gpu；"gpu" → --gpu-backend vulkan；"auto" → 不指定。
+    始终传 --no-punctuation：否则服务端会把 TTS 后端误判为需要标点恢复并尝试下载
+    FireRedPunc 模型。codec_model 用于 IndexTTS 的 BigVGAN 声码器等伴随模型；
+    voice_path 用于 IndexTTS 等不支持按请求切换参考音色的后端（服务端启动时固定参考）。"""
+    cmd = [exe_path, "--server", "--backend", backend, "-m", model_path,
+           "--voice-dir", voice_dir, "--no-punctuation",
+           "--host", "127.0.0.1", "--port", str(port)]
+    if codec_model:
+        cmd += ["--codec-model", codec_model]
+    if voice_path:
+        cmd += ["--voice", voice_path, "--i-have-rights"]
+    if cache_dir:
+        cmd += ["--cache-dir", cache_dir]
+    if device == "cpu":
+        cmd += ["--no-gpu"]
+    elif device == "gpu":
+        cmd += ["--gpu-backend", "vulkan"]
+    if on_log:
+        on_log("启动 crispasr 配音服务: " + subprocess.list2cmdline(cmd))
+    env = None
+    if env_extra:
+        env = os.environ.copy()
+        env.update(env_extra)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            creationflags=subprocess.CREATE_NO_WINDOW, env=env)
+
+    def _drain_output(p, logger):
+        start_time = time.time()
+        try:
+            for line in iter(p.stdout.readline, b""):
+                line = line.decode("utf-8", errors="replace").rstrip()
+                if not line:
+                    continue
+                if time.time() - start_time < 20 and logger:
+                    logger(f"[crispasr-tts] {line}")
+        except Exception:
+            pass
+
+    threading.Thread(target=_drain_output, args=(proc, on_log), daemon=True).start()
+
+    deadline = time.time() + 180.0
+    url = f"http://127.0.0.1:{port}/v1/models"
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"crispasr 配音服务启动失败，退出码: {proc.returncode}")
+        if _http_ok(url, timeout=2.0):
+            if on_log:
+                on_log(f"crispasr 配音服务已就绪 (端口 {port})")
+            return proc
+        time.sleep(0.3)
+    stop_translate_server(proc)
+    raise TimeoutError("crispasr 配音服务启动超时（180 秒）")
+
+
+def tts_request(base_url: str, text: str, voice: str = "voice_base",
+                language: str = "", timeout: float = 600.0):
+    """POST /v1/audio/speech 克隆配音。
+
+    请求里跳过逐句 AI 声明（spoken_disclaimer=false + marking_attestation），
+    音频仍带机器可读水印 / C2PA 来源标记。返回 (wav_bytes, 小写 headers)。"""
+    payload = {
+        "input": text,
+        "voice": voice,
+        "response_format": "wav",
+        "spoken_disclaimer": False,
+        "marking_attestation": "I accept the AI-content disclosure duty",
+        "consent_attestation": "I have the speaker's consent for voice cloning",
+    }
+    if language:
+        payload["language"] = language
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/audio/speech",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+    return data, hdrs
+
+
+def _source_text_by_span(srt_path: str) -> dict:
+    """源字幕 (start_ms, end_ms) → 纯文本，用于 qwen3-tts 逐句参考文本匹配"""
+    result = {}
+    if not srt_path or not os.path.isfile(srt_path):
+        return result
+    try:
+        for sub in parse_srt(srt_path):
+            span = _cue_span_ms(sub)
+            text = strip_dub_text(sub.get("text", ""))
+            if span and text:
+                result[span] = text
+    except Exception:
+        pass
+    return result
+
+
+def build_cue_references(ffmpeg: str, vocals_path: str, cues, out_dir: str,
+                         needs_text: bool = False, source_text_by_span=None,
+                         min_ref_s: float | None = None, log=None):
+    """逐句原声参考：从分离后的原人声 vocals.wav 按 cue 时间裁剪参考片段（24kHz 单声道）。
+
+    返回 (voice_names, stats)：voice_names[i] 为 "cue_0001" 或回退用的 "voice_base"。
+    needs_text=True 时（qwen3-tts）同时写 <name>.txt（原句 ASR 文本），无对应文本则回退。"""
+    voice_names = ["voice_base"] * len(cues)
+    stats = {"total": len(cues), "used": 0, "short": 0, "empty": 0,
+             "missing_text": 0, "long": 0}
+    tmp_wav = None
+    try:
+        fd, tmp_wav = tempfile.mkstemp(suffix=".wav", prefix="crispasr_cueref_")
+        os.close(fd)
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+               "-i", vocals_path, "-vn", "-ac", "1", "-ar", str(DUB_TTS_RATE),
+               "-c:a", "pcm_s16le", tmp_wav]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+        if proc.returncode != 0 or not os.path.isfile(tmp_wav) or os.path.getsize(tmp_wav) < 1024:
+            err = (proc.stdout or b"").decode("utf-8", "replace")[-300:]
+            if log:
+                log(f"❌ 逐句参考：原人声转 24kHz 失败: {err}")
+            return voice_names, stats
+        with wave.open(tmp_wav, "rb") as w:
+            sr = w.getframerate()
+            total_frames = w.getnframes()
+            total_ms = int(total_frames * 1000 / sr)
+            min_frames = int((DUB_CUE_REF_MIN_S if min_ref_s is None
+                              else max(0.2, float(min_ref_s))) * sr)
+            max_frames = int(DUB_CUE_REF_MAX_S * sr)
+            for i, cue in enumerate(cues):
+                start_ms = int(cue["start_ms"])
+                end_ms = int(cue["end_ms"])
+                # 不越界到相邻字幕，避免把别人的台词裁进参考
+                safe_lo_ms = max(0, int(cues[i - 1]["end_ms"]) if i > 0 else 0)
+                safe_hi_ms = min(total_ms,
+                                 int(cues[i + 1]["start_ms"]) if i + 1 < len(cues) else total_ms)
+                win_lo_ms = max(safe_lo_ms, start_ms - int(DUB_CUE_REF_PAD_S * 1000))
+                win_hi_ms = min(safe_hi_ms, end_ms + int(DUB_CUE_REF_PAD_S * 1000))
+                if win_hi_ms <= win_lo_ms:
+                    stats["empty"] += 1
+                    continue
+                start_f = max(0, min(total_frames, int(win_lo_ms * sr / 1000)))
+                end_f = max(0, min(total_frames, int(win_hi_ms * sr / 1000)))
+                if end_f - start_f < max(1, sr // 5):
+                    stats["empty"] += 1
+                    continue
+                w.setpos(start_f)
+                raw = w.readframes(end_f - start_f)
+                trimmed = _trim_silence_pcm(raw, sr, threshold=180, pad_ms=60)
+                if not trimmed:
+                    stats["empty"] += 1
+                    continue
+                frames_trim = len(trimmed) // 2
+                if frames_trim < min_frames:
+                    stats["short"] += 1
+                    continue
+                if frames_trim > max_frames:
+                    stats["long"] += 1
+                    if not needs_text:
+                        # IndexTTS 仅需音频：截取中间 10s，避免参考过长拖慢 prompt
+                        arr = array.array("h")
+                        arr.frombytes(trimmed[:frames_trim * 2])
+                        if sys.byteorder == "big":
+                            arr.byteswap()
+                        mid = (frames_trim - max_frames) // 2
+                        arr = arr[mid:mid + max_frames]
+                        if sys.byteorder == "big":
+                            arr.byteswap()
+                        trimmed = arr.tobytes()
+                    # qwen3-tts 需要逐句参考文本，保留整段音频以免文本与音频不匹配
+                name = f"cue_{i + 1:04d}"
+                if needs_text:
+                    ref_text = ""
+                    if source_text_by_span:
+                        ref_text = source_text_by_span.get((start_ms, end_ms), "")
+                    if not ref_text:
+                        stats["missing_text"] += 1
+                        continue
+                    with open(os.path.join(out_dir, name + ".txt"),
+                              "w", encoding="utf-8") as f:
+                        f.write(ref_text)
+                _write_wav_pcm(os.path.join(out_dir, name + ".wav"), trimmed, sr, 1)
+                voice_names[i] = name
+                stats["used"] += 1
+    except Exception as e:
+        if log:
+            log(f"⚠ 逐句参考裁剪出错，已回退基准参考: {e}")
+    finally:
+        if tmp_wav and os.path.isfile(tmp_wav):
+            try:
+                os.remove(tmp_wav)
+            except OSError:
+                pass
+    return voice_names, stats
+
+
+def build_dub_mix_cmd(ffmpeg: str, acc: str, vocals: str, out_audio: str,
+                      bg_gain: float, duck: bool) -> list:
+    """构建混音命令：分离伴奏按背景音量、克隆人声转 44.1k 立体声并叠回时间轴，
+    可选侧链压缩（有人声时压低背景），输出 44.1kHz 立体声 AAC（m4a）。"""
+    if duck:
+        voice_chain = ("[1:a]aresample=44100,pan=stereo|c0=c0|c1=c0,"
+                       "apad,asplit=2[voice_mix][voice_sc]")
+        mix_chain = ("[bg][voice_sc]sidechaincompress=threshold=0.03:ratio=8:"
+                     "attack=5:release=250[bgd];"
+                     "[bgd][voice_mix]amix=inputs=2:duration=first:normalize=0,"
+                     "alimiter=limit=0.98[out]")
+    else:
+        voice_chain = ("[1:a]aresample=44100,pan=stereo|c0=c0|c1=c0,"
+                       "apad[voice_mix]")
+        mix_chain = ("[bg][voice_mix]amix=inputs=2:duration=first:normalize=0,"
+                     "alimiter=limit=0.98[out]")
+    bg_chain = (f"[0:a]aresample=44100,aformat=channel_layouts=stereo,"
+                f"volume={bg_gain:.4f}[bg]")
+    fc = ";".join([voice_chain, bg_chain, mix_chain])
+    return [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", acc, "-i", vocals, "-filter_complex", fc,
+            "-map", "[out]", "-ar", "44100", "-ac", "2",
+            "-c:a", "aac", "-b:a", "192k", out_audio]
+
+
+def build_dub_mux_cmd(ffmpeg: str, video: str, mix_audio: str, out: str,
+                      target_lang: str = "", target_lang_code: str = "",
+                      reencode_original: bool = False,
+                      original_audio_count: int = 1) -> list:
+    """构建双音轨封装命令：视频流 copy；音轨 0 = 译制配音（唯一默认音轨），
+    原视频音轨全部保留为后续音轨（默认尝试直接 copy；reencode_original=True 时
+    原音轨转 AAC）。"""
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+           "-i", video, "-i", mix_audio,
+           "-map", "0:v:0", "-map", "1:a:0", "-map", "0:a?",
+           "-map_metadata", "0", "-map_chapters", "0",
+           "-c:v", "copy"]
+    if reencode_original:
+        cmd += ["-c:a", "aac", "-b:a", "256k", "-c:a:0", "copy"]
+    else:
+        cmd += ["-c:a", "copy"]
+    title = f"配音-{target_lang}" if target_lang else "Dubbed"
+    cmd += ["-disposition:a:0", "default"]
+    for k in range(1, max(0, int(original_audio_count)) + 1):
+        cmd += [f"-disposition:a:{k}", "0"]
+    cmd += ["-metadata:s:a:0", f"title={title}"]
+    if target_lang_code:
+        iso = DUB_LANG_ISO.get(target_lang_code, "und")
+        cmd += ["-metadata:s:a:0", f"language={iso}"]
+    cmd += [out]
+    return cmd
+
+
+def _sep_log_wanted(line: str, logged: int) -> bool:
+    """过滤人声分离子进程的刷屏日志：只保留关键行 + 开头少量行"""
+    low = line.lower()
+    if any(k in low for k in ("wrote ", "error", "failed", "warning",
+                              "gpu_backend", "backend =", "loaded hparams",
+                              "separated ")):
+        return True
+    return logged < 12
+
+
+# ---------------------------------------------------------------------------
 # 主界面
 # ---------------------------------------------------------------------------
 class CrispASRGui:
-    # 标签页索引：字幕转写 / 字幕翻译 / 实时翻译 / 声音克隆
-    TAB_ASR, TAB_TRANS, TAB_LIVE, TAB_CLONE = 0, 1, 2, 3
+    # 标签页索引：字幕转写 / 字幕翻译 / 实时翻译 / 声音克隆 / 电影配音
+    TAB_ASR, TAB_TRANS, TAB_LIVE, TAB_CLONE, TAB_DUB = 0, 1, 2, 3, 4
 
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -1537,6 +2260,10 @@ class CrispASRGui:
         self.process: subprocess.Popen | None = None       # crispasr 进程
         self.translate_server_proc: subprocess.Popen | None = None  # 本地字幕翻译服务（crispasr --server）
         self.translate_server_port: int = 0  # 本地字幕翻译服务当前监听的端口（自动分配）
+        self.tts_server_proc: subprocess.Popen | None = None  # 电影配音的克隆 TTS 服务
+        self.tts_server_port: int = 0
+        self.tts_cli_procs: list = []  # IndexTTS 逐句参考模式的并行 CLI 合成进程
+        self.sep_process: subprocess.Popen | None = None  # 当前人声分离进程（可与转写并行）
         self.live_translate_proc: subprocess.Popen | None = None  # 实时翻译专用 crispasr 翻译服务
         self.live_capture_proc: subprocess.Popen | None = None    # 实时翻译指定麦克风时的 ffmpeg 采集进程
         self.running = False
@@ -1568,6 +2295,7 @@ class CrispASRGui:
         self._on_vad_toggle()
         self._on_translate_mode_change()
         self._sync_clone_model()
+        self._sync_dub_models()
         self.root.after(100, self._poll_queues)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -1654,6 +2382,34 @@ class CrispASRGui:
         self.clone_consent_var = tk.BooleanVar(value=False)
         self.clone_models = scan_clone_models()
 
+        # 电影配音（人声分离 → 字幕转写 → 字幕翻译 → 克隆配音 → 混音封装）
+        self.dub_video_path = tk.StringVar(value=c.get("dub_video_path", ""))
+        self.dub_output_path = tk.StringVar(value=c.get("dub_output_path", ""))
+        self.dub_sep_model_var = tk.StringVar(value=c.get("dub_sep_model", ""))
+        self.dub_clone_model_var = tk.StringVar(value=c.get("dub_clone_model", ""))
+        self.dub_indextts_model_var = tk.StringVar(value=c.get("dub_indextts_model", ""))
+        self.dub_tts_backend_var = tk.StringVar(
+            value=c.get("dub_tts_backend", DUB_TTS_BACKENDS["indextts"]["label"]))
+        self.dub_tts_device_var = tk.StringVar(value=c.get("dub_tts_device", "自动"))
+        self.dub_ref_mode_var = tk.StringVar(
+            value=c.get("dub_ref_mode", DUB_REF_MODE_OPTIONS[0][0]))
+        self.dub_out_source_srt_var = tk.BooleanVar(
+            value=bool(c.get("dub_out_source_srt", True)))
+        self.dub_out_target_srt_var = tk.BooleanVar(
+            value=bool(c.get("dub_out_target_srt", True)))
+        self.dub_out_audio_var = tk.BooleanVar(value=bool(c.get("dub_out_audio", True)))
+        self.dub_out_video_var = tk.BooleanVar(value=bool(c.get("dub_out_video", True)))
+        self.dub_voice_path = tk.StringVar(value=c.get("dub_voice_path", ""))
+        self.dub_ref_text_var = tk.StringVar(value=c.get("dub_ref_text", ""))
+        self.dub_max_speed_var = tk.DoubleVar(value=float(c.get("dub_max_speed", 1.5)))
+        self.dub_voice_gain_var = tk.DoubleVar(value=float(c.get("dub_voice_gain", 100.0)))
+        self.dub_bg_volume_var = tk.DoubleVar(value=float(c.get("dub_bg_volume", 60.0)))
+        self.dub_duck_var = tk.BooleanVar(value=bool(c.get("dub_duck", True)))
+        self.dub_reuse_var = tk.BooleanVar(value=bool(c.get("dub_reuse", False)))
+        self.dub_consent_var = tk.BooleanVar(value=False)
+        self.separate_models = scan_separate_models()
+        self.indextts_models = scan_indextts_models()
+
     # ---------------- UI ----------------
     def _build_ui(self):
         pad = {"padx": 10, "pady": 4}
@@ -1685,6 +2441,11 @@ class CrispASRGui:
         tab_clone.rowconfigure(0, weight=1)
         self.notebook.add(tab_clone, text="声音克隆")
         self._build_clone_tab(tab_clone)
+
+        # ---- 电影配音标签页（整条离线配音流水线） ----
+        tab_dub = ttk.Frame(self.notebook)
+        self.notebook.add(tab_dub, text="电影配音")
+        self._build_dub_tab(self._scrollable(tab_dub))
 
         # 标签页切换时，底部的「开始/停止/进度条」随之控制当前页工作
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
@@ -2320,6 +3081,280 @@ class CrispASRGui:
             foreground="orange")
         self.clone_gpu_note.grid(row=11, column=0, columnspan=3, sticky="w", **pad)
 
+    def _build_dub_tab(self, parent):
+        pad = {"padx": 10, "pady": 4}
+        ttk.Label(parent, justify="left", wraplength=820, foreground="#555",
+                  text="一条离线流水线：字幕转写（基于原声，与人声分离并行）→ 字幕翻译（大模型）"
+                       "→ 逐句克隆配音（IndexTTS / Qwen3-TTS）→ 混音并封装视频；"
+                       "人声分离用于保留配乐/音效并提供原片人声参考。识别/翻译参数沿用「字幕转写」「字幕翻译」页当前设置。").grid(
+            row=0, column=0, sticky="w", padx=10, pady=(10, 2))
+
+        # ---- 输入 / 输出 ----
+        frm_io = ttk.LabelFrame(parent, text="输入 / 输出")
+        frm_io.grid(row=1, column=0, sticky="ew", padx=10, pady=4)
+        frm_io.columnconfigure(1, weight=1)
+
+        ttk.Label(frm_io, text="视频文件:").grid(row=0, column=0, sticky="e", **pad)
+        ttk.Entry(frm_io, textvariable=self.dub_video_path, width=60).grid(
+            row=0, column=1, sticky="we", **pad)
+        ttk.Button(frm_io, text="浏览", command=lambda: self._browse_file_var(
+            self.dub_video_path,
+            [("视频文件", "*.mp4 *.mkv *.mov *.avi *.flv *.wmv *.ts *.m2ts *.webm *.m4v"),
+             ("所有文件", "*.*")])).grid(row=0, column=2, padx=(4, 8))
+
+        ttk.Label(frm_io, text="输出视频:").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Entry(frm_io, textvariable=self.dub_output_path, width=60).grid(
+            row=1, column=1, sticky="we", **pad)
+        ttk.Button(frm_io, text="浏览", command=self._browse_dub_output).grid(
+            row=1, column=2, padx=(4, 8))
+
+        ttk.Label(frm_io, foreground="gray", justify="left", wraplength=760,
+                  text="中间文件与产物统一生成到「输出视频」所在目录（不写输入目录）：工作目录 <基名>.dubwork/，"
+                       "原文 <基名>.source.srt、译文 <基名>.dub.srt、翻译音轨 <基名>.dub.m4a、视频 <基名>.dub.mp4；"
+                       "若输出名为 xxx.dub.mp4，基名取 xxx（如 D:/SSIS-586.dub.mp4 → D:/SSIS-586.dubwork）。").grid(
+            row=2, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 2))
+        ttk.Checkbutton(frm_io,
+                        text="复用已有中间结果（中断后续跑：已存在的分离结果 / 字幕 / 逐句 TTS 直接复用）",
+                        variable=self.dub_reuse_var).grid(
+            row=3, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 2))
+
+        out_row = ttk.Frame(frm_io)
+        out_row.grid(row=4, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 0))
+        ttk.Label(out_row, text="生成产物:").pack(side="left")
+        ttk.Checkbutton(out_row, text="原文 SRT",
+                        variable=self.dub_out_source_srt_var).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(out_row, text="译文 SRT",
+                        variable=self.dub_out_target_srt_var).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(out_row, text="翻译音轨 (m4a)",
+                        variable=self.dub_out_audio_var).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(out_row, text="封装视频（双音轨：配音+原声）",
+                        variable=self.dub_out_video_var).pack(side="left", padx=(8, 0))
+        ttk.Label(frm_io, foreground="gray", justify="left", wraplength=760,
+                  text="SRT 不保留说话人前缀（如 (speaker 0)）；封装视频保留原视频音轨并新增默认配音音轨；"
+                       "只勾选 SRT 时会跳过配音/混音/封装。").grid(
+            row=5, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 6))
+
+        # ---- 人声分离 ----
+        frm_sep = ttk.LabelFrame(parent, text="人声分离（原人声用于转写，配乐/音效作为背景保留）")
+        frm_sep.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
+        frm_sep.columnconfigure(1, weight=1)
+        ttk.Label(frm_sep, text="分离模型:").grid(row=0, column=0, sticky="e", **pad)
+        self.dub_sep_combo = ttk.Combobox(frm_sep, textvariable=self.dub_sep_model_var,
+                                          state="readonly", width=48,
+                                          values=self.separate_models)
+        self.dub_sep_combo.grid(row=0, column=1, sticky="we", **pad)
+        ttk.Button(frm_sep, text="模型管理...", command=self._open_model_manager).grid(
+            row=0, column=2, padx=(4, 8))
+        ttk.Label(frm_sep, foreground="gray", justify="left", wraplength=760,
+                  text="电影对白推荐 Voice Isolator（约 109MB：人声更干净，背景轨为单声道 48kHz）；"
+                       "音乐/立体声场景用 HTDemucs 或 Mel-Band-RoFormer。设备沿用「字幕转写」页"
+                       "（Vulkan GPU 推荐，CPU 慢很多）。").grid(
+            row=1, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
+
+        # ---- 克隆配音 ----
+        frm_cl = ttk.LabelFrame(parent, text="克隆配音（TTS 后端 / 参考音色 / 逐句原声参考）")
+        frm_cl.grid(row=3, column=0, sticky="ew", padx=10, pady=4)
+        frm_cl.columnconfigure(1, weight=1)
+
+        ttk.Checkbutton(frm_cl, text="我确认拥有参考声音（基准参考/原片人声）的克隆授权 (--i-have-rights)",
+                        variable=self.dub_consent_var).grid(
+            row=0, column=0, columnspan=3, sticky="w", **pad)
+
+        ttk.Label(frm_cl, text="基准参考音频（可选）:").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Entry(frm_cl, textvariable=self.dub_voice_path, width=60).grid(
+            row=1, column=1, sticky="we", **pad)
+        ttk.Button(frm_cl, text="浏览", command=lambda: self._browse_file_var(
+            self.dub_voice_path,
+            [("音频文件", "*.wav *.mp3 *.flac *.m4a *.ogg *.aac *.opus *.wma *.aiff"),
+             ("所有文件", "*.*")])).grid(row=1, column=2, padx=(4, 8))
+
+        ttk.Label(frm_cl, text="基准参考文本（可选）:").grid(row=2, column=0, sticky="e", **pad)
+        ttk.Entry(frm_cl, textvariable=self.dub_ref_text_var, width=60).grid(
+            row=2, column=1, sticky="we", **pad)
+        ttk.Button(frm_cl, text="自动识别", command=self._on_dub_ref_asr).grid(
+            row=2, column=2, padx=(4, 8))
+        ttk.Label(frm_cl, foreground="gray", justify="left", wraplength=720,
+                  text="可全部留空：逐句原声参考直接使用原片该句人声；角色固定参考留空时自动从原片人声截取最长可用句作基准参考"
+                       "（仅手动提供基准音频且用 qwen3-tts 时才必须填参考文本）").grid(
+            row=3, column=1, sticky="w", padx=10)
+
+        ttk.Label(frm_cl, text="TTS 后端:").grid(row=4, column=0, sticky="e", **pad)
+        self.dub_tts_backend_combo = ttk.Combobox(
+            frm_cl, textvariable=self.dub_tts_backend_var, state="readonly", width=48,
+            values=[s["label"] for s in DUB_TTS_BACKENDS.values()])
+        self.dub_tts_backend_combo.grid(row=4, column=1, sticky="we", **pad)
+        self.dub_tts_backend_combo.bind("<<ComboboxSelected>>",
+                                        self._on_dub_tts_backend_changed)
+        ttk.Button(frm_cl, text="模型管理...", command=self._open_model_manager).grid(
+            row=4, column=2, padx=(4, 8))
+
+        ttk.Label(frm_cl, text="TTS 模型:").grid(row=5, column=0, sticky="e", **pad)
+        self.dub_clone_combo = ttk.Combobox(frm_cl, textvariable=self.dub_clone_model_var,
+                                            state="readonly", width=48,
+                                            values=self.clone_models)
+        self.dub_clone_combo.grid(row=5, column=1, sticky="we", **pad)
+        ttk.Button(frm_cl, text="模型管理...", command=self._open_model_manager).grid(
+            row=5, column=2, padx=(4, 8))
+
+        dev_row = ttk.Frame(frm_cl)
+        dev_row.grid(row=6, column=1, columnspan=2, sticky="w", pady=4)
+        ttk.Label(dev_row, text="合成设备:").pack(side="left")
+        ttk.Combobox(dev_row, textvariable=self.dub_tts_device_var, state="readonly",
+                     width=13, values=DUB_TTS_DEVICE_OPTIONS).pack(
+            side="left", padx=(4, 16))
+        ttk.Label(dev_row, text="参考音色:").pack(side="left")
+        ttk.Combobox(dev_row, textvariable=self.dub_ref_mode_var, state="readonly",
+                     width=34, values=[lbl for lbl, _ in DUB_REF_MODE_OPTIONS]).pack(
+            side="left", padx=(4, 0))
+
+        self.dub_tts_hint_lbl = ttk.Label(frm_cl, foreground="gray", justify="left",
+                                          wraplength=760, text="")
+        self.dub_tts_hint_lbl.grid(row=7, column=0, columnspan=3, sticky="w",
+                                   padx=10, pady=(2, 0))
+        ttk.Label(frm_cl, foreground="orange", justify="left", wraplength=760,
+                  text="提示：逐句原声参考需要分离后的人声（vocals.wav），用原片该句人声作参考以贴近原句语气/"
+                       "语速，过短句自动回退基准参考；每句自动跳过语音 AI 声明，音频仍带机器可读水印/"
+                       "来源标记。请自行确保对配音成品的 AI 披露与授权合规。").grid(
+            row=8, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
+
+        # ---- 时间轴与混音参数 ----
+        frm_mix = ttk.LabelFrame(parent, text="配音时间轴与混音参数")
+        frm_mix.grid(row=4, column=0, sticky="ew", padx=10, pady=4)
+
+        ttk.Label(frm_mix, text="目标语言:").grid(row=0, column=0, sticky="e", **pad)
+        ttk.Combobox(frm_mix, textvariable=self.target_lang, width=12,
+                     values=["简体中文", "繁體中文", "英语", "日语", "韩语"]).grid(
+            row=0, column=1, sticky="w", **pad)
+        ttk.Label(frm_mix, text="（同「字幕翻译」页）", foreground="gray").grid(
+            row=0, column=2, sticky="w", **pad)
+
+        ttk.Label(frm_mix, text="最大语速倍率:").grid(row=0, column=3, sticky="e", **pad)
+        ttk.Spinbox(frm_mix, from_=1.0, to=2.0, increment=0.1,
+                    textvariable=self.dub_max_speed_var, width=6).grid(
+            row=0, column=4, sticky="w", **pad)
+        ttk.Label(frm_mix, text="超出时间窗时 atempo 加速（保持音高）", foreground="gray").grid(
+            row=0, column=5, sticky="w", **pad)
+
+        ttk.Label(frm_mix, text="人声音量 %:").grid(row=1, column=0, sticky="e", **pad)
+        ttk.Spinbox(frm_mix, from_=0, to=300, increment=5,
+                    textvariable=self.dub_voice_gain_var, width=6).grid(
+            row=1, column=1, sticky="w", **pad)
+        ttk.Label(frm_mix, text="背景音量 %:").grid(row=1, column=3, sticky="e", **pad)
+        ttk.Spinbox(frm_mix, from_=0, to=200, increment=5,
+                    textvariable=self.dub_bg_volume_var, width=6).grid(
+            row=1, column=4, sticky="w", **pad)
+        ttk.Checkbutton(frm_mix, text="人声出现时自动压低背景（ducking）",
+                        variable=self.dub_duck_var).grid(
+            row=1, column=5, sticky="w", **pad)
+
+        self.dub_status_lbl = ttk.Label(parent, foreground="#555", justify="left",
+                                        wraplength=820, text="")
+        self.dub_status_lbl.grid(row=5, column=0, sticky="w", padx=10, pady=(2, 8))
+
+    def _browse_dub_output(self):
+        initial = ""
+        v = self.dub_video_path.get().strip()
+        if v:
+            initial = os.path.splitext(os.path.basename(v))[0] + ".dub.mp4"
+        path = filedialog.asksaveasfilename(
+            title="选择配音输出视频", defaultextension=".mp4",
+            initialfile=initial or "movie.dub.mp4",
+            filetypes=[("MP4 视频", "*.mp4"), ("Matroska 视频", "*.mkv"),
+                       ("所有文件", "*.*")])
+        if path:
+            self.dub_output_path.set(path)
+
+    def _dub_tts_backend_spec(self) -> dict:
+        return dub_tts_backend_spec(self.dub_tts_backend_var.get())
+
+    def _dub_ref_mode_id(self) -> str:
+        label = self.dub_ref_mode_var.get()
+        for lbl, rid in DUB_REF_MODE_OPTIONS:
+            if lbl == label:
+                return rid
+        return "cue"
+
+    def _on_dub_tts_backend_changed(self, event=None):
+        spec = self._dub_tts_backend_spec()
+        self.dub_tts_device_var.set(spec["default_device"])
+        self._sync_dub_models()
+
+    def _sync_dub_models(self):
+        """刷新电影配音页的分离模型 / TTS 模型下拉与默认选中"""
+        self.dub_sep_combo["values"] = self.separate_models
+        if self.dub_sep_model_var.get() not in self.separate_models:
+            prefer = "voice-isolator-q8_0.gguf"
+            if prefer not in self.separate_models:
+                prefer = next((m for m in self.separate_models
+                               if "htdemucs" in m.lower() and "q8" in m.lower()), "")
+            if not prefer:
+                prefer = next((m for m in self.separate_models
+                               if "htdemucs" in m.lower()), "")
+            if not prefer and self.separate_models:
+                prefer = self.separate_models[0]
+            self.dub_sep_model_var.set(prefer)
+        labels = [s["label"] for s in DUB_TTS_BACKENDS.values()]
+        if self.dub_tts_backend_var.get() not in labels:
+            self.dub_tts_backend_var.set(DUB_TTS_BACKENDS["indextts"]["label"])
+        spec = self._dub_tts_backend_spec()
+        if spec["id"] == "indextts":
+            candidates = self.indextts_models
+            self.dub_clone_combo.configure(textvariable=self.dub_indextts_model_var)
+            var = self.dub_indextts_model_var
+            prefer = "indextts-gpt-q8_0.gguf"
+            if prefer not in candidates:
+                prefer = next((m for m in candidates if "q4_k" in m.lower()), "")
+        else:
+            candidates = self.clone_models
+            self.dub_clone_combo.configure(textvariable=self.dub_clone_model_var)
+            var = self.dub_clone_model_var
+            prefer = "qwen3-tts-12hz-0.6b-base-q8_0.gguf"
+            if prefer not in candidates:
+                prefer = next((m for m in candidates if "q8_0" in m.lower()), "")
+        self.dub_clone_combo["values"] = candidates
+        if var.get() not in candidates:
+            var.set(prefer or (candidates[0] if candidates else ""))
+        if self.dub_tts_device_var.get() not in DUB_TTS_DEVICE_OPTIONS:
+            self.dub_tts_device_var.set("自动")
+        hint = spec["hint"]
+        if spec["id"] == "indextts":
+            gpt = var.get()
+            gpt_path = self._model_path(gpt) or os.path.join(MODELS_DIR, gpt)
+            codec = resolve_indextts_codec(gpt_path, self.extra_models) if gpt else ""
+            if not gpt:
+                hint += ("  ⚠ 未找到 IndexTTS GPT 模型（模型管理 → TTS 模型下载 "
+                         "indextts-gpt-q8_0.gguf + indextts-bigvgan.gguf）")
+            elif not codec:
+                hint += "  ⚠ 未找到 BigVGAN 声码器（需 indextts-bigvgan.gguf）"
+            else:
+                hint += f"  |  声码器: {os.path.basename(codec)}"
+        if self._dub_ref_mode_id() == "cue":
+            hint += ("  |  逐句原声参考（IndexTTS 逐句走 CLI 并行合成）"
+                     if spec["id"] == "indextts" else "  |  逐句原声参考已启用")
+        hint += ("  |  自动设备: " +
+                 ("GPU Vulkan（beam=1 + KV 驻显存）"
+                  if spec["default_device"].startswith("GPU") else "CPU"))
+        if hasattr(self, "dub_tts_hint_lbl"):
+            self.dub_tts_hint_lbl.config(text=hint)
+        self._refresh_dub_status()
+
+    def _refresh_dub_status(self):
+        if not hasattr(self, "dub_status_lbl"):
+            return
+        model = self.model_var.get() or "（未选择）"
+        lang = self.lang_var.get()
+        if self.translate_mode_var.get() == "local":
+            trans = f"本地 {os.path.basename(self.local_translate_model.get().strip()) or '（未设置）'}"
+        else:
+            trans = f"远程 {self.remote_model_name.get().strip() or '（未设置）'}"
+        spec = self._dub_tts_backend_spec()
+        tmodel = (self.dub_indextts_model_var.get() if spec["id"] == "indextts"
+                  else self.dub_clone_model_var.get()) or "（未选择）"
+        refmode = "逐句原声" if self._dub_ref_mode_id() == "cue" else "固定参考"
+        self.dub_status_lbl.config(
+            text=f"当前共用设置 · 识别: {model}（{lang}） | 翻译: {trans} → {self.target_lang.get()} | "
+                 f"TTS: {spec['label']} / {tmodel}（{refmode} · 设备 {self.dub_tts_device_var.get()}）")
+
     def _clone_talkers_for(self, backend):
         """返回给定后端匹配的本地 talker 模型文件名列表"""
         b = backend.lower()
@@ -2532,6 +3567,32 @@ class CrispASRGui:
         self.clone_output_path.set(cfg.get("clone_output_path", ""))
         self.clone_target_lang_var.set(cfg.get("clone_target_lang", "") or "自动")
         self.clone_source_lang_var.set(cfg.get("clone_source_lang", "") or "自动")
+        # 电影配音
+        self.dub_video_path.set(cfg.get("dub_video_path", "") or "")
+        self.dub_output_path.set(cfg.get("dub_output_path", "") or "")
+        if cfg.get("dub_sep_model"):
+            self.dub_sep_model_var.set(cfg["dub_sep_model"])
+        if cfg.get("dub_clone_model"):
+            self.dub_clone_model_var.set(cfg["dub_clone_model"])
+        if cfg.get("dub_indextts_model"):
+            self.dub_indextts_model_var.set(cfg["dub_indextts_model"])
+        if cfg.get("dub_tts_backend"):
+            self.dub_tts_backend_var.set(cfg["dub_tts_backend"])
+        if cfg.get("dub_tts_device"):
+            self.dub_tts_device_var.set(cfg["dub_tts_device"])
+        if cfg.get("dub_ref_mode"):
+            self.dub_ref_mode_var.set(cfg["dub_ref_mode"])
+        self.dub_out_source_srt_var.set(bool(cfg.get("dub_out_source_srt", True)))
+        self.dub_out_target_srt_var.set(bool(cfg.get("dub_out_target_srt", True)))
+        self.dub_out_audio_var.set(bool(cfg.get("dub_out_audio", True)))
+        self.dub_out_video_var.set(bool(cfg.get("dub_out_video", True)))
+        self.dub_voice_path.set(cfg.get("dub_voice_path", "") or "")
+        self.dub_ref_text_var.set(cfg.get("dub_ref_text", "") or "")
+        self.dub_max_speed_var.set(float(cfg.get("dub_max_speed", 1.5) or 1.5))
+        self.dub_voice_gain_var.set(float(cfg.get("dub_voice_gain", 100.0)))
+        self.dub_bg_volume_var.set(float(cfg.get("dub_bg_volume", 60.0)))
+        self.dub_duck_var.set(bool(cfg.get("dub_duck", True)))
+        self.dub_reuse_var.set(bool(cfg.get("dub_reuse", False)))
         # 外部 crispasr.exe / 模型下载源 / 外部导入的模型
         self.exe_path_var.set(cfg.get("crispasr_exe_path", "") or "")
         self.ffmpeg_path_var.set(cfg.get("ffmpeg_path", "") or "")
@@ -2604,6 +3665,25 @@ class CrispASRGui:
             "clone_output_path": self.clone_output_path.get(),
             "clone_target_lang": self.clone_target_lang_var.get(),
             "clone_source_lang": self.clone_source_lang_var.get(),
+            "dub_video_path": self.dub_video_path.get(),
+            "dub_output_path": self.dub_output_path.get(),
+            "dub_sep_model": self.dub_sep_model_var.get(),
+            "dub_clone_model": self.dub_clone_model_var.get(),
+            "dub_indextts_model": self.dub_indextts_model_var.get(),
+            "dub_tts_backend": self.dub_tts_backend_var.get(),
+            "dub_tts_device": self.dub_tts_device_var.get(),
+            "dub_ref_mode": self.dub_ref_mode_var.get(),
+            "dub_out_source_srt": bool(self.dub_out_source_srt_var.get()),
+            "dub_out_target_srt": bool(self.dub_out_target_srt_var.get()),
+            "dub_out_audio": bool(self.dub_out_audio_var.get()),
+            "dub_out_video": bool(self.dub_out_video_var.get()),
+            "dub_voice_path": self.dub_voice_path.get(),
+            "dub_ref_text": self.dub_ref_text_var.get(),
+            "dub_max_speed": _var_float(self.dub_max_speed_var, 1.5),
+            "dub_voice_gain": _var_float(self.dub_voice_gain_var, 100.0),
+            "dub_bg_volume": _var_float(self.dub_bg_volume_var, 60.0),
+            "dub_duck": bool(self.dub_duck_var.get()),
+            "dub_reuse": bool(self.dub_reuse_var.get()),
             "crispasr_exe_path": self.exe_path_var.get().strip(),
             "ffmpeg_path": self.ffmpeg_path_var.get().strip(),
             "extra_models": list(self.extra_models),
@@ -2776,6 +3856,8 @@ class CrispASRGui:
         self.aligner_models = [d for d, _ in lists["aligner"]]
         self.vad_models = [d for d, _ in lists["vad"]]
         self.clone_models = [d for d, _ in lists["clone"]]
+        self.indextts_models = [d for d, _ in lists["indextts"]]
+        self.separate_models = [d for d, _ in lists["separate"]]
         self._model_resolve = {}
         for group in lists.values():
             for disp, path in group:
@@ -2805,6 +3887,7 @@ class CrispASRGui:
                 next((n for n in self.vad_models if "silero" in n.lower()),
                      self.vad_models[0] if self.vad_models else "silero"))
         self._sync_clone_model()
+        self._sync_dub_models()
         self._refresh_model_status()
         self._refresh_live_status()
 
@@ -2903,13 +3986,42 @@ class CrispASRGui:
                 self.progress_var.set(text)
         self.ui_queue.put(_do)
 
+    def _set_progress_busy(self, text=""):
+        """进度条切为不确定动画（滚动效果）+ 提示文字，用于暂无百分比进度的阶段，
+        避免进度条一直停在 0% 像卡死。已是动画模式时只更新文字，不重置动画。"""
+        def _do():
+            if str(self.progress.cget("mode")) != "indeterminate":
+                self.progress.stop()
+                self.progress["mode"] = "indeterminate"
+                self.progress_pct.set("…")
+                self.progress.start(12)
+            if text:
+                self.progress_var.set(text)
+        self.ui_queue.put(_do)
+
+    def _clear_progress_busy(self, pct=None, text=""):
+        """退出不确定动画，恢复确定百分比模式（可选同时设置数值与文字）"""
+        def _do():
+            if str(self.progress.cget("mode")) == "indeterminate":
+                self.progress.stop()
+                self.progress["mode"] = "determinate"
+            if pct is not None:
+                pct_c = max(0, min(100, int(pct)))
+                self.progress["value"] = pct_c
+                self.progress_pct.set(f"{pct_c}%")
+            if text:
+                self.progress_var.set(text)
+        self.ui_queue.put(_do)
+
     # ---------------- 运行 ----------------
     def _on_run(self):
-        """底部「开始」按钮：根据当前标签页分派到转写 / 翻译 / 实时翻译 / 声音克隆"""
+        """底部「开始」按钮：根据当前标签页分派到转写 / 翻译 / 实时翻译 / 声音克隆 / 电影配音"""
         if self.running:
             return
         idx = self.notebook.index("current")
-        if idx == self.TAB_CLONE:
+        if idx == self.TAB_DUB:
+            self._on_dub_run()
+        elif idx == self.TAB_CLONE:
             self._on_clone_run()
         elif idx == self.TAB_LIVE:
             self._on_live_run()
@@ -2923,7 +4035,10 @@ class CrispASRGui:
         if self.running:
             return
         idx = self.notebook.index("current")
-        if idx == self.TAB_CLONE:
+        if idx == self.TAB_DUB:
+            self.run_btn.config(text="开始配音")
+            self._refresh_dub_status()
+        elif idx == self.TAB_CLONE:
             self.run_btn.config(text="开始合成")
         elif idx == self.TAB_LIVE:
             self.run_btn.config(text="开始实时翻译")
@@ -3776,6 +4891,1417 @@ class CrispASRGui:
         self._log("❌ 未生成输出音频")
         return False
 
+    # ---------------- 电影配音（整条流水线） ----------------
+    def _on_dub_run(self):
+        if self.running:
+            return
+        exe = self._exe_path()
+        if not os.path.isfile(exe):
+            messagebox.showerror(
+                "错误", f"未找到 crispasr.exe：\n{exe}\n\n"
+                         "请点击「程序与模型设置」中的「导入」选择 crispasr.exe")
+            return
+        video = self.dub_video_path.get().strip()
+        if not video:
+            messagebox.showwarning("提示", "请先选择要配音的视频文件")
+            return
+        if not os.path.isfile(video):
+            messagebox.showerror("错误", f"视频文件不存在：\n{video}")
+            return
+        if os.path.splitext(video)[1].lower() not in VIDEO_EXTS:
+            messagebox.showwarning("提示", "电影配音仅支持视频文件（mp4/mkv/mov 等）")
+            return
+        if not self._require_ffmpeg("电影配音（提取音频 / 混音 / 封装）"):
+            return
+
+        out_source_srt = bool(self.dub_out_source_srt_var.get())
+        out_target_srt = bool(self.dub_out_target_srt_var.get())
+        out_audio = bool(self.dub_out_audio_var.get())
+        out_video = bool(self.dub_out_video_var.get())
+        if not (out_source_srt or out_target_srt or out_audio or out_video):
+            messagebox.showwarning(
+                "提示", "请至少勾选一个生成产物（原文 SRT / 译文 SRT / 翻译音轨 / 封装视频）")
+            return
+        need_audio = out_audio or out_video
+
+        sep_sel = self.dub_sep_model_var.get().strip()
+        sep_path = self._model_path(sep_sel) or os.path.join(MODELS_DIR, sep_sel)
+        if not sep_sel or not os.path.isfile(sep_path):
+            messagebox.showerror(
+                "错误", "请先下载人声分离模型并在本页「分离模型」中选择：\n"
+                         "电影对白推荐 Voice Isolator v1 (q8_0)；音乐/立体声场景可用 HTDemucs 或 Mel-Band-RoFormer")
+            return
+        sep_low = os.path.basename(sep_path).lower()
+        if ("voice-isolator" in sep_low and "f16" in sep_low
+                and self.device_var.get().startswith("GPU")):
+            if not messagebox.askyesno(
+                    "已知问题（Voice Isolator f16 + Vulkan）",
+                    "实测 crispasr 0.8.61 的 voice-isolator-f16.gguf 在 Vulkan 下会输出全零静音，"
+                    "导致字幕和配音全为空。\n\n"
+                    "建议改用 voice-isolator-q8_0.gguf（GPU 正常），或把「字幕转写」页设备改为 CPU（很慢）。"
+                    "\n\n仍要继续吗？",
+                    icon="warning", default=messagebox.NO):
+                return
+
+        asr_model = self.model_var.get().strip()
+        if not asr_model:
+            messagebox.showerror("错误", "请先在「字幕转写」页选择 ASR 模型")
+            return
+        if not self._check_model_file(asr_model, "ASR 模型"):
+            return
+        if (infer_backend(asr_model) in ALIGNER_REQUIRED_BACKENDS
+                and not (self.use_aligner_var.get()
+                         and self.aligner_var.get().strip())):
+            messagebox.showwarning(
+                "提示", "当前 ASR 模型没有原生时间戳，无法生成字幕时间轴。\n"
+                         "请先回到「字幕转写」页勾选 CTC 强制对齐并选择对齐器模型")
+            return
+        if (self.use_aligner_var.get() and self.aligner_var.get().strip()
+                and not self._check_model_file(self.aligner_var.get(), "对齐器")):
+            return
+        if not self._check_translate_params():
+            return
+
+        spec = self._dub_tts_backend_spec()
+        target_lang = self.target_lang.get().strip() or "简体中文"
+        clone_sel = ""
+        clone_path = ""
+        codec_model_path = ""
+        voice = ""
+        ref_text = ""
+        if need_audio:
+            if spec["target_langs"] is not None and target_lang not in spec["target_langs"]:
+                allowed = " / ".join(sorted(spec["target_langs"]))
+                messagebox.showerror(
+                    "错误", f"当前 TTS 后端「{spec['label']}」只支持目标语言：{allowed}。\n\n"
+                             f"目标语言「{target_lang}」请改用 Qwen3-TTS 后端，或将目标语言改为中文/英文")
+                return
+            if spec["id"] == "indextts":
+                clone_sel = self.dub_indextts_model_var.get().strip()
+                clone_path = self._model_path(clone_sel) or os.path.join(MODELS_DIR, clone_sel)
+                if not clone_sel or not os.path.isfile(clone_path):
+                    messagebox.showerror(
+                        "错误", "未找到 IndexTTS GPT 模型。\n"
+                                 "请在「模型管理 → TTS 模型」下载 indextts-gpt-q8_0.gguf 和 indextts-bigvgan.gguf")
+                    return
+                codec_model_path = resolve_indextts_codec(clone_path, self.extra_models)
+                if not codec_model_path:
+                    messagebox.showerror(
+                        "错误", "未找到 IndexTTS 的 BigVGAN 声码器（indextts-bigvgan.gguf）。\n"
+                                 "请在「模型管理 → TTS 模型」下载，并放到 models 目录（或与 GPT 模型同目录）")
+                    return
+            else:
+                clone_sel = self.dub_clone_model_var.get().strip()
+                clone_path = self._model_path(clone_sel) or os.path.join(MODELS_DIR, clone_sel)
+                if not clone_sel or clone_sel == "auto" or not os.path.isfile(clone_path):
+                    messagebox.showerror(
+                        "错误", "未找到 Qwen3-TTS 声音克隆模型。\n"
+                                 "请在「模型管理 → TTS 模型」下载 qwen3-tts-12hz-0.6b-base-q8_0"
+                                 "（及 12Hz tokenizer）")
+                    return
+                codec_model_path = ""
+
+            voice = self.dub_voice_path.get().strip()
+            if voice and not os.path.isfile(voice):
+                messagebox.showerror("错误", f"基准参考音频不存在：\n{voice}")
+                return
+            ref_text = self.dub_ref_text_var.get().strip()
+            if voice and spec["needs_ref_text"] and not ref_text:
+                messagebox.showwarning(
+                    "提示", "已提供基准参考音频时，qwen3-tts 必须填写其参考文本；"
+                             "或清空基准参考音频改用原片人声自动提取")
+                return
+            if not self.dub_consent_var.get():
+                messagebox.showwarning("提示", "请勾选确认拥有参考声音（基准参考与原片人声）的克隆授权")
+                return
+
+        out = self.dub_output_path.get().strip()
+        if out_video:
+            if not out:
+                out = os.path.splitext(video)[0] + ".dub.mp4"
+                self.dub_output_path.set(out)
+            out = os.path.abspath(out)
+            if os.path.normcase(out) == os.path.normcase(os.path.abspath(video)):
+                messagebox.showerror("错误", "输出视频不能覆盖原视频文件，请另选输出路径")
+                return
+        else:
+            out = os.path.abspath(out) if out else (os.path.splitext(video)[0] + ".dub.mp4")
+        try:
+            os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        except OSError as e:
+            messagebox.showerror("错误", f"无法创建输出目录：{e}")
+            return
+        out_paths = dub_output_paths(out)
+
+        max_speed = min(2.0, max(1.0, _var_float(self.dub_max_speed_var, 1.5)))
+        voice_gain = min(3.0, max(0.0, _var_float(self.dub_voice_gain_var, 100.0) / 100.0))
+        bg_gain = min(2.0, max(0.0, _var_float(self.dub_bg_volume_var, 60.0) / 100.0))
+        tts_dev_label = self.dub_tts_device_var.get().strip()
+        if tts_dev_label == "CPU":
+            tts_device = "cpu"
+        elif tts_dev_label.startswith("GPU"):
+            tts_device = "gpu"
+        else:
+            tts_device = "gpu" if spec["default_device"].startswith("GPU") else "cpu"
+        ref_mode = self._dub_ref_mode_id()
+
+        # 在主线程读取所有 Tk 变量并快照，工作线程只用 cfg
+        cfg = {
+            "video": os.path.abspath(video),
+            "out_path": out,
+            "work_dir": out_paths["work_dir"],
+            "reuse": bool(self.dub_reuse_var.get()),
+            "sep_model_path": sep_path,
+            "asr_model": asr_model,
+            "tts_backend": spec["id"],
+            "tts_cli": spec["cli"],
+            "tts_needs_ref_text": spec["needs_ref_text"],
+            "tts_model_path": clone_path,
+            "tts_codec_model_path": codec_model_path,
+            "tts_model_label": clone_sel,
+            "tts_device": tts_device,
+            "ref_mode": ref_mode,
+            "out_source_srt": out_source_srt,
+            "out_target_srt": out_target_srt,
+            "out_audio": out_audio,
+            "out_video": out_video,
+            "source_lang_code": self._lang_code(),
+            "threads": _var_int(self.threads_var, 4),
+            "voice_path": os.path.abspath(voice) if voice else "",
+            "ref_text": ref_text,
+            "target_lang": target_lang,
+            "tts_lang": DUB_TARGET_LANG_CODES.get(target_lang, ""),
+            "max_speed": max_speed,
+            "voice_gain": voice_gain,
+            "bg_gain": bg_gain,
+            "duck": bool(self.dub_duck_var.get()),
+            # 翻译参数快照（与「字幕翻译」页一致）
+            "translate_mode": self.translate_mode_var.get(),
+            "remote_api_url": self.remote_api_url.get().strip(),
+            "remote_model_name": self.remote_model_name.get().strip(),
+            "remote_api_key": self.remote_api_key.get().strip(),
+            "context_size": _var_int(self.context_size, 5),
+            "translate_batch_size": _var_int(self.translate_batch_size, 3),
+            "translate_delay": _var_float(self.translate_delay, 0.2),
+            "translate_prompt": self._prompt_template(),
+            "source_lang": self._resolve_source_lang(),
+            "context_use_translated": bool(self.context_use_translated.get()),
+            "clean_punct": bool(self.asr_clean_punct.get()),
+            "max_punct_run": _var_int(self.asr_max_punct_run, 2),
+        }
+
+        self._save_config()
+        self.running = True
+        self.stop_flag = False
+        self.run_btn.config(state="disabled")
+        self.cancel_btn.config(state="normal")
+        self.progress.stop()
+        self.progress["mode"] = "determinate"
+        self.progress["value"] = 0
+        self.progress_pct.set("0%")
+        self.progress_var.set("配音处理中..." if need_audio else "字幕处理中...")
+        threading.Thread(target=self._do_dub, args=(cfg,), daemon=True).start()
+
+    def _do_dub(self, cfg):
+        t_start = time.time()
+        self._log("═══════ 电影配音流水线 ═══════")
+        self._log(f"视频: {cfg['video']}")
+        self._log(f"输出: {cfg['out_path']}")
+        self._log(f"工作目录: {cfg['work_dir']}")
+        ffmpeg = self._ffmpeg_path()
+        exe = self._exe_path()
+        work_dir = cfg["work_dir"]
+        out_paths = dub_output_paths(cfg["out_path"])
+        tmp_dirs = []
+        result_ok = False
+        try:
+            os.makedirs(work_dir, exist_ok=True)
+            device = self.device_var.get()
+            vocals_path = os.path.join(work_dir, "vocals.wav")
+            acc_path = os.path.join(work_dir, "accompaniment.wav")
+            source_srt = os.path.join(work_dir, "source.srt")
+            target_srt = os.path.join(work_dir, "target.srt")
+
+            # ---- 阶段 1: 提取原声音频（转写与分离共用） ----
+            need_sep = not (cfg["reuse"] and os.path.isfile(vocals_path)
+                            and os.path.isfile(acc_path)
+                            and os.path.getsize(vocals_path) > 1024
+                            and os.path.getsize(acc_path) > 1024)
+            need_asr = not (cfg["reuse"] and os.path.isfile(source_srt)
+                            and os.path.getsize(source_srt) > 0)
+            mix44 = ""
+            asr16 = ""
+            if need_sep or need_asr:
+                self._log("═══ 阶段 1/6: 提取原声音频 ═══")
+                self._update_progress(1, "提取音频...")
+                mix44, asr16 = self._dub_extract_audio(cfg, ffmpeg, tmp_dirs,
+                                                       need_sep, need_asr)
+                if self.stop_flag:
+                    return
+                if (need_sep and not mix44) or (need_asr and not asr16):
+                    return
+                self._update_progress(3, "音频提取完成")
+            else:
+                self._log("↻ 复用已有字幕转写结果（source.srt）与分离结果（vocals.wav / accompaniment.wav）")
+                self._update_progress(42, "复用已有结果")
+
+            def run_asr_stage(pct_lo: float = 3.0, pct_hi: float = 24.0) -> bool:
+                self._log("═══ 阶段 2/6: 字幕转写（原声，未分离） ═══")
+                if not asr16 or not os.path.isfile(asr16):
+                    self._log("❌ 原声 16kHz 音频不存在，无法转写")
+                    return False
+
+                def asr_cb(pct, text):
+                    if pct is None:
+                        self._set_progress_busy(f"字幕转写：{text}")
+                    else:
+                        pct_m = pct_lo + (pct_hi - pct_lo) * pct / 100.0
+                        self._clear_progress_busy(pct_m, f"字幕转写 {pct}%")
+
+                ok = self._run_crispasr(asr16, source_srt, cfg["asr_model"],
+                                        0, 1, 1.0, progress_cb=asr_cb)
+                if not ok:
+                    self._log("❌ 字幕转写失败" + ("（已停止）" if self.stop_flag else ""))
+                    return False
+                self._clear_progress_busy(pct_hi, "字幕转写完成")
+                self._log(f"原文字幕已保存: {source_srt}")
+                return True
+
+            # ---- 阶段 2-3: 字幕转写（原声）与人声分离：都在时并行执行 ----
+            if need_asr and need_sep:
+                self._log("转写（原声）与人声分离将并行执行，互不等待")
+                sep_result = {"ok": False}
+
+                def sep_worker():
+                    try:
+                        sep_result["ok"] = self._dub_separate(
+                            cfg, ffmpeg, exe, device, vocals_path, acc_path,
+                            tmp_dirs, mix44, manage_progress=False, announce=True)
+                    except Exception as e:
+                        self._log(f"❌ 人声分离出错: {e}")
+                        sep_result["ok"] = False
+
+                sep_thread = threading.Thread(target=sep_worker, daemon=True)
+                sep_thread.start()
+                asr_ok = run_asr_stage(3.0, 24.0)
+                if not asr_ok or self.stop_flag:
+                    self._terminate_sep_process()
+                    sep_thread.join(timeout=5.0)
+                    return
+                t_wait = time.time()
+                while sep_thread.is_alive():
+                    if self.stop_flag:
+                        self._terminate_sep_process()
+                    sep_thread.join(timeout=0.5)
+                    if sep_thread.is_alive() and not self.stop_flag:
+                        el = int(time.time() - t_wait)
+                        self._set_progress_busy(
+                            f"字幕转写完成，等待人声分离… {el // 60:02d}:{el % 60:02d}")
+                if self.stop_flag:
+                    return
+                if not sep_result["ok"]:
+                    self._log("❌ 人声分离失败")
+                    return
+                self._clear_progress_busy(42, "字幕转写与人声分离完成")
+            elif need_sep:
+                self._log("↻ 复用已有字幕转写结果（source.srt）")
+                self._update_progress(24, "复用转写字幕")
+                if not self._dub_separate(cfg, ffmpeg, exe, device,
+                                          vocals_path, acc_path, tmp_dirs,
+                                          mix44, manage_progress=True):
+                    return
+            elif need_asr:
+                self._log("↻ 复用已有分离结果（vocals.wav / accompaniment.wav）")
+                if not run_asr_stage(3.0, 42.0):
+                    return
+            if self.stop_flag:
+                return
+            if os.path.isfile(vocals_path) and wav_is_effectively_silent(vocals_path):
+                self._log("❌ 检测到工作目录中的 vocals.wav 为全零静音（可能是之前分离失败的旧产物），"
+                          "已中止以避免生成垃圾配音")
+                self._log("   请删除工作目录（.dubwork）或取消勾选「复用已有中间结果」后重新运行；"
+                          "若使用 voice-isolator，请改用 voice-isolator-q8_0.gguf + GPU"
+                          "（f16 在 Vulkan 下会输出全零）")
+                return
+            n_pref = clean_srt_speaker_prefixes(source_srt)
+            if n_pref:
+                self._log(f"🧹 已移除 {n_pref} 条字幕的说话人前缀（SRT 不保留说话人前缀）")
+
+            # ---- 阶段 4: 字幕翻译 ----
+            if cfg["reuse"] and os.path.isfile(target_srt) and os.path.getsize(target_srt) > 0:
+                self._log("↻ 复用已有翻译字幕（target.srt）；若改了目标语言/翻译参数请取消勾选「复用已有中间结果」")
+                self._update_progress(58, "复用译文字幕")
+            else:
+                self._log("═══ 阶段 4/6: 字幕翻译 ═══")
+
+                def trans_cb(done, total):
+                    pct = 42 + int((done / total) * 16) if total else 58
+                    self._update_progress(pct, f"字幕翻译 {done}/{total}")
+
+                ok = self._dub_translate_srt(source_srt, target_srt, trans_cb, cfg)
+                if not ok:
+                    self._log("❌ 字幕翻译失败" + ("（已停止）" if self.stop_flag else ""))
+                    return
+                self._clear_progress_busy(58, "字幕翻译完成")
+            out_source_srt = out_paths["source_srt"]
+            out_target_srt = out_paths["target_srt"]
+            if cfg.get("out_source_srt"):
+                try:
+                    clean_srt_speaker_prefixes(source_srt)
+                    shutil.copyfile(source_srt, out_source_srt)
+                    self._ensure_utf8_bom(out_source_srt)
+                    self._log(f"原文 SRT 已保存: {out_source_srt}")
+                except OSError as e:
+                    self._log(f"⚠ 无法写出 {out_source_srt}: {e}")
+            if cfg.get("out_target_srt"):
+                try:
+                    shutil.copyfile(target_srt, out_target_srt)
+                    self._ensure_utf8_bom(out_target_srt)
+                    self._log(f"译文 SRT 已保存: {out_target_srt}")
+                except OSError as e:
+                    self._log(f"⚠ 无法写出 {out_target_srt}: {e}")
+            if self.stop_flag:
+                return
+
+            need_audio = bool(cfg.get("out_audio") or cfg.get("out_video"))
+            if not need_audio:
+                self._log("已跳过阶段 5-6：未选择「翻译音轨」或「封装视频」产物")
+                self._clear_progress_busy(100, "字幕已生成")
+                result_ok = True
+            else:
+                # ---- 阶段 5: 克隆配音 ----
+                self._log("═══ 阶段 5/6: 克隆配音合成 ═══")
+                dubbed_wav = os.path.join(work_dir, "dubbed_vocals.wav")
+                if not self._dub_synthesize(cfg, ffmpeg, exe, target_srt, dubbed_wav, tmp_dirs):
+                    return
+                if self.stop_flag:
+                    return
+
+                # ---- 阶段 6: 混音 + 可选封装 ----
+                self._log("═══ 阶段 6/6: 混音" +
+                          ("与视频封装" if cfg.get("out_video") else "") + " ═══")
+                mix_m4a = os.path.join(work_dir, "dub_mix.m4a")
+                if not self._dub_mix(cfg, ffmpeg, acc_path, dubbed_wav, mix_m4a):
+                    return
+                if self.stop_flag:
+                    return
+                if cfg.get("out_audio"):
+                    out_audio = out_paths["audio"]
+                    try:
+                        shutil.copyfile(mix_m4a, out_audio)
+                        self._log(f"翻译音轨已保存: {out_audio}")
+                    except OSError as e:
+                        self._log(f"❌ 无法写出翻译音轨 {out_audio}: {e}")
+                        return
+                if cfg.get("out_video"):
+                    if not self._dub_mux(cfg, ffmpeg, mix_m4a):
+                        return
+                else:
+                    self._clear_progress_busy(100, "全部完成")
+                result_ok = True
+        except Exception as e:
+            self._log(f"❌ 电影配音出错: {e}")
+            import traceback
+            self._log(traceback.format_exc())
+        finally:
+            for p in list(self.tts_cli_procs):
+                if p.poll() is None:
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+            self.tts_cli_procs = []
+            self._terminate_sep_process()
+            if self.tts_server_proc is not None:
+                stop_translate_server(self.tts_server_proc, self._log, label="crispasr 配音服务")
+                self.tts_server_proc = None
+            self.tts_server_port = 0
+            self._stop_translate_server()
+            for d in tmp_dirs:
+                shutil.rmtree(d, ignore_errors=True)
+            self._cleanup_tmp()
+            elapsed = time.time() - t_start
+            if result_ok:
+                produced = []
+                if cfg.get("out_source_srt"):
+                    produced.append(out_paths["source_srt"])
+                if cfg.get("out_target_srt"):
+                    produced.append(out_paths["target_srt"])
+                if cfg.get("out_audio"):
+                    produced.append(out_paths["audio"])
+                if cfg.get("out_video"):
+                    produced.append(out_paths["video"])
+                produced = [x for x in produced if os.path.isfile(x)]
+                self._log(f"✅ 电影配音完成（总耗时 {elapsed:.1f}s / {elapsed / 60:.1f}min）")
+                for x in produced:
+                    self._log(f"  产物: {x}")
+                self._log(f"  中间文件: {cfg['work_dir']}")
+                msg = ("处理完成，已生成：\n" + "\n".join(produced)) if produced else "处理完成"
+                self.ui_queue.put(lambda m=msg: messagebox.showinfo("完成", m))
+            elif self.stop_flag:
+                self._log("⏹ 已停止。已完成的分离结果 / 字幕 / 逐句 TTS 保留在工作目录，"
+                          "勾选「复用已有中间结果」可从中断处续跑")
+            else:
+                self._log("❌ 电影配音未完成，请检查上方日志")
+            self.running = False
+            self.stop_flag = False
+            self.ui_queue.put(self._on_finish_ui)
+
+    def _terminate_sep_process(self):
+        p = self.sep_process
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+    def _dub_extract_audio(self, cfg, ffmpeg, tmp_dirs, need_sep: bool, need_asr: bool):
+        """阶段 1：从原视频提取并校正时间轴；返回 (44.1k 原声, 16k 单声道原声) 路径。"""
+        tmp_dir = tempfile.mkdtemp(prefix="crispasr_dub_audio_")
+        tmp_dirs.append(tmp_dir)
+        mix44 = ""
+        asr16 = ""
+        if need_sep:
+            mix44 = os.path.join(tmp_dir, "mix44.wav")
+            cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                   "-i", cfg["video"], "-vn", "-ac", "2", "-ar", "44100",
+                   "-c:a", "pcm_s16le", mix44]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  creationflags=subprocess.CREATE_NO_WINDOW)
+            if (proc.returncode != 0 or not os.path.isfile(mix44)
+                    or os.path.getsize(mix44) < 1024):
+                err = (proc.stdout or b"").decode("utf-8", "replace")[-500:]
+                self._log(f"❌ 提取音频失败（视频可能没有音轨）: {err}")
+                return "", ""
+            fixed = self._align_audio_timeline(ffmpeg, cfg["video"], mix44, 44100,
+                                               channels=2)
+            if fixed:
+                try:
+                    shutil.move(fixed, mix44)
+                except OSError:
+                    self.tmp_files.append(mix44)
+                    mix44 = fixed
+            if need_asr:
+                asr16 = os.path.join(tmp_dir, "mix16.wav")
+                cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                       "-i", mix44, "-vn", "-ac", "1", "-ar", "16000",
+                       "-c:a", "pcm_s16le", asr16]
+                p2 = subprocess.run(cmd, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+                if (p2.returncode != 0 or not os.path.isfile(asr16)
+                        or os.path.getsize(asr16) < 1024):
+                    err = (p2.stdout or b"").decode("utf-8", "replace")[-300:]
+                    self._log(f"❌ 原声转 16kHz 失败: {err}")
+                    return mix44, ""
+        elif need_asr:
+            asr16 = os.path.join(tmp_dir, "mix16.wav")
+            cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                   "-i", cfg["video"], "-vn", "-ac", "1", "-ar", "16000",
+                   "-c:a", "pcm_s16le", asr16]
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  creationflags=subprocess.CREATE_NO_WINDOW)
+            if (proc.returncode != 0 or not os.path.isfile(asr16)
+                    or os.path.getsize(asr16) < 1024):
+                err = (proc.stdout or b"").decode("utf-8", "replace")[-500:]
+                self._log(f"❌ 提取音频失败（视频可能没有音轨）: {err}")
+                return "", ""
+            fixed = self._align_audio_timeline(ffmpeg, cfg["video"], asr16, 16000,
+                                               channels=1)
+            if fixed:
+                try:
+                    shutil.move(fixed, asr16)
+                except OSError:
+                    self.tmp_files.append(asr16)
+                    asr16 = fixed
+        return mix44, asr16
+
+    def _dub_separate(self, cfg, ffmpeg, exe, device, vocals_path, acc_path,
+                      tmp_dirs, mix_wav: str, manage_progress: bool = True,
+                      announce: bool = True) -> bool:
+        """阶段 3：人声分离（使用阶段 1 提取的原声 mix_wav）；产出 vocals.wav 与 accompaniment.wav"""
+        sep_tmp = tempfile.mkdtemp(prefix="crispasr_dub_sep_")
+        tmp_dirs.append(sep_tmp)
+        if announce:
+            self._log("═══ 阶段 3/6: 人声分离 ═══")
+        try:
+            base_threads = int(cfg.get("threads") or self.threads_var.get() or 4)
+        except (TypeError, ValueError):
+            base_threads = 4
+        sep_name = os.path.basename(cfg["sep_model_path"]).lower()
+        is_vi = "voice-isolator" in sep_name
+        cpu_n = os.cpu_count() or 4
+        # Voice Isolator 的 STFT/iSTFT 等 host 侧计算随线程数加速（实测 4→8 线程快约 24%，
+        # 8→12 无进一步收益），这里自动提升到最多 8 线程；其他分离模型沿用用户设置。
+        sep_threads = base_threads
+        if is_vi:
+            sep_threads = min(cpu_n, max(base_threads, min(8, cpu_n)))
+            if sep_threads > base_threads:
+                self._log(f"Voice Isolator 分离线程数自动提升：{base_threads} → {sep_threads}"
+                          f"（提升 host 侧并行度）")
+        sep_out = os.path.join(sep_tmp, "out")
+        os.makedirs(sep_out, exist_ok=True)
+        cmd = [exe, "--separate", "-m", cfg["sep_model_path"], "-f", mix_wav,
+               "--sep-output-dir", sep_out, "-t", str(sep_threads)]
+        if self._is_external_model(cfg["sep_model_path"]):
+            cmd += ["--cache-dir", MODELS_DIR]
+        if device.startswith("CPU"):
+            cmd += ["-ng"]
+        elif device.startswith("GPU"):
+            cmd += ["--gpu-backend", "vulkan"]
+        self._log("命令: " + subprocess.list2cmdline(cmd))
+        t0 = time.time()
+        busy_stop = threading.Event()
+        if manage_progress:
+            self._set_progress_busy("人声分离中… 00:00")
+
+            def ticker():
+                while not busy_stop.wait(1.0):
+                    el = int(time.time() - t0)
+                    txt = f"人声分离中… {el // 60:02d}:{el % 60:02d}"
+
+                    def _upd(t=txt):
+                        if not busy_stop.is_set():
+                            self.progress_var.set(t)
+                    self.ui_queue.put(_upd)
+
+            threading.Thread(target=ticker, daemon=True).start()
+        proc = subprocess.Popen(
+            cmd, cwd=APP_DIR,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            bufsize=1, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.sep_process = proc
+        logged = 0
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if self.stop_flag:
+                break
+            line = line.rstrip("\n")
+            if not line.strip():
+                continue
+            if _sep_log_wanted(line, logged):
+                self._log("  " + line)
+                logged += 1
+        proc.wait()
+        rc = proc.returncode
+        if self.sep_process is proc:
+            self.sep_process = None
+        busy_stop.set()
+        if self.stop_flag:
+            self._log("⚠ 已手动停止（人声分离）")
+            return False
+        if rc != 0:
+            self._log(f"❌ 人声分离失败（退出码 {rc}）")
+            return False
+        stems = sorted(f for f in os.listdir(sep_out) if f.lower().endswith(".wav"))
+        if not stems:
+            self._log("❌ 人声分离未生成任何 WAV 轨道")
+            return False
+        vocal_names = [f for f in stems
+                       if "vocal" in f.lower() or "voice" in f.lower()]
+        if not vocal_names:
+            self._log(f"❌ 分离结果中没有找到人声轨（得到: {', '.join(stems)}）")
+            return False
+        vocal_file = os.path.join(sep_out, vocal_names[0])
+        other_files = [os.path.join(sep_out, f) for f in stems if f != vocal_names[0]]
+        if not other_files:
+            self._log("❌ 分离结果中没有伴奏/背景轨")
+            return False
+        self._log(f"分离完成: 人声={vocal_names[0]}，背景轨={len(other_files)} 条"
+                  f"（{', '.join(os.path.basename(x) for x in other_files)}）")
+        try:
+            shutil.copyfile(vocal_file, vocals_path)
+            if len(other_files) == 1:
+                shutil.copyfile(other_files[0], acc_path)
+            else:
+                # 多条背景轨（htdemucs: drums/bass/other）混合为完整伴奏
+                cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+                for p in other_files:
+                    cmd += ["-i", p]
+                fc = ("".join(f"[{i}:a]" for i in range(len(other_files)))
+                      + f"amix=inputs={len(other_files)}:normalize=0,alimiter=limit=0.95")
+                cmd += ["-filter_complex", fc, "-c:a", "pcm_s16le", acc_path]
+                mproc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT,
+                                       creationflags=subprocess.CREATE_NO_WINDOW)
+                if (mproc.returncode != 0 or not os.path.isfile(acc_path)
+                        or os.path.getsize(acc_path) < 1024):
+                    err = (mproc.stdout or b"").decode("utf-8", "replace")[-500:]
+                    self._log(f"❌ 背景轨混音失败: {err}")
+                    return False
+        except OSError as e:
+            self._log(f"❌ 保存分离结果失败: {e}")
+            return False
+        if wav_is_effectively_silent(vocals_path):
+            self._log("❌ 人声分离输出为全零静音（vocals.wav 无有效音频）：后续转写/配音已中止")
+            sep_name = os.path.basename(cfg["sep_model_path"]).lower()
+            if "voice-isolator" in sep_name and "f16" in sep_name:
+                self._log("   已知问题：voice-isolator-f16.gguf 在 Vulkan 下会输出全零（CPU 正常）；"
+                          "请改用 voice-isolator-q8_0.gguf + GPU，或把设备改为 CPU")
+            else:
+                self._log("   请检查分离模型与实际设备（Voice Isolator 建议 q8_0 + GPU）")
+            for pth in (vocals_path, acc_path):
+                try:
+                    if os.path.isfile(pth):
+                        os.remove(pth)
+                except OSError:
+                    pass
+            return False
+        if manage_progress:
+            self._clear_progress_busy(42, "人声分离完成")
+        self._log(f"分离结果已保存: {vocals_path} / {acc_path}")
+        return True
+
+    def _dub_translate_srt(self, srt_path, out_path, on_progress, cfg) -> bool:
+        """翻译字幕到指定路径（与「字幕翻译」页共用翻译引擎与参数）"""
+        subtitles = parse_srt(srt_path)
+        for sub in subtitles:
+            sub["text"] = strip_speaker_prefix(sub.get("text", ""))
+        subtitles = [s for s in subtitles if (s.get("text") or "").strip()]
+        if cfg["clean_punct"] and subtitles:
+            fix_negative_timestamps(subtitles)
+            cleaned, dropped = clean_punct_garbage(subtitles, cfg["max_punct_run"])
+            if dropped:
+                self._log(f"🧹 已跳过 {dropped} 条纯标点/空白/喘息字幕")
+                subtitles = cleaned
+        if not subtitles:
+            self._log("没有可翻译的字幕")
+            return False
+        self._log(f"共 {len(subtitles)} 条字幕，开始翻译（目标语言: {cfg['target_lang']}）...")
+        if cfg["translate_mode"] == "local":
+            if not self._ensure_translate_server():
+                return False
+            base_url = f"http://127.0.0.1:{self.translate_server_port}/v1"
+            model_name, api_key = "local", "not-needed"
+            sampling = TRANSLATE_SAMPLING_LOCAL
+        else:
+            base_url = cfg["remote_api_url"].rstrip("/")
+            model_name = cfg["remote_model_name"]
+            api_key = cfg["remote_api_key"] or "not-needed"
+            sampling = TRANSLATE_SAMPLING_REMOTE
+        result = translate_subtitles(
+            subtitles, model_name, base_url, api_key,
+            target_lang=cfg["target_lang"],
+            context_size=cfg["context_size"],
+            batch_size=cfg["translate_batch_size"],
+            delay=cfg["translate_delay"],
+            on_progress=on_progress, on_log=self._log,
+            check_stop=lambda: self.stop_flag,
+            prompt_template=cfg["translate_prompt"],
+            source_lang=cfg["source_lang"],
+            sampling=sampling,
+            context_use_translated=cfg["context_use_translated"])
+        if result["stopped"]:
+            self._log("⏹ 翻译已停止，不保存半成品")
+            return False
+        if result["failed"]:
+            self._log(f"⚠ 有 {len(result['failed'])} 条翻译失败，已保留原文")
+        if len(result["failed"]) == len(subtitles):
+            self._log("❌ 全部条目翻译失败")
+            return False
+        write_srt(result["subtitles"], out_path)
+        self._log(f"翻译字幕已保存: {out_path}")
+        return True
+
+    def _dub_synthesize(self, cfg, ffmpeg, exe, target_srt, dubbed_wav, tmp_dirs) -> bool:
+        """阶段 5：逐句克隆配音（基准参考 / 逐句原声参考），按时间轴拼成整条配音轨"""
+        raw_subs = parse_srt(target_srt)
+        cues = []
+        for sub in raw_subs:
+            text = strip_dub_text(sub.get("text", ""))
+            span = _cue_span_ms(sub)
+            if not text or not span:
+                continue
+            start_ms, end_ms = span
+            if end_ms <= start_ms:
+                end_ms = start_ms + 1000
+            cues.append({"text": text, "start_ms": max(0, start_ms), "end_ms": end_ms})
+        if not cues:
+            self._log("❌ 译文字幕中没有可用于配音的台词")
+            return False
+        spec = DUB_TTS_BACKENDS.get(cfg.get("tts_backend", "qwen3-tts"),
+                                    DUB_TTS_BACKENDS["qwen3-tts"])
+        needs_text = bool(cfg.get("tts_needs_ref_text", spec["needs_ref_text"]))
+        backend_model = cfg["tts_model_path"]
+        model_base = os.path.basename(backend_model)
+        ref_mode = cfg.get("ref_mode", "speaker")
+        tts_device = cfg.get("tts_device", "cpu")
+        dev_labels = {"cpu": "CPU", "gpu": "GPU (Vulkan)", "auto": "自动"}
+        self._log(f"共 {len(cues)} 句台词需要配音（后端: {spec['label']}，"
+                  f"设备: {dev_labels.get(tts_device, tts_device)}，"
+                  f"目标语言: {cfg['target_lang']}）")
+
+        total_duration = probe_media_duration(ffmpeg, cfg["video"])
+        if total_duration <= 0:
+            try:
+                with wave.open(os.path.join(cfg["work_dir"], "accompaniment.wav"), "rb") as w:
+                    total_duration = w.getnframes() / float(w.getframerate())
+            except Exception:
+                total_duration = cues[-1]["end_ms"] / 1000.0 + 10.0
+        if total_duration <= 0:
+            total_duration = cues[-1]["end_ms"] / 1000.0 + 10.0
+        self._log(f"时间轴总时长: {total_duration:.1f}s")
+
+        # ASCII 临时 voice-dir（避免中文路径问题）：基准参考 voice_base + 逐句参考 cue_XXXX
+        vdir = tempfile.mkdtemp(prefix="crispasr_dub_voice_")
+        tmp_dirs.append(vdir)
+        base_voice_path = cfg.get("voice_path", "") or ""
+        has_base = bool(base_voice_path and os.path.isfile(base_voice_path))
+        voice_wav = os.path.join(vdir, "voice_base.wav")
+        base_ref_sig = ""
+        if has_base:
+            vproc = subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                 "-i", base_voice_path, "-vn", "-ac", "1", "-ar", "24000",
+                 "-c:a", "pcm_s16le", voice_wav],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            if (vproc.returncode != 0 or not os.path.isfile(voice_wav)
+                    or os.path.getsize(voice_wav) < 1000):
+                err = (vproc.stdout or b"").decode("utf-8", "replace")[-500:]
+                self._log(f"❌ 基准参考音频预处理失败: {err}")
+                return False
+            if needs_text:
+                with open(os.path.join(vdir, "voice_base.txt"), "w", encoding="utf-8") as f:
+                    f.write(cfg["ref_text"])
+            with open(voice_wav, "rb") as f:
+                voice_digest = hashlib.md5(f.read()).hexdigest()[:12]
+            base_ref_sig = voice_digest + (("|" + cfg["ref_text"]) if needs_text else "")
+        else:
+            self._log("未提供基准参考音频：将直接从原片分离人声提取参考音色")
+
+        vocals_path = os.path.join(cfg["work_dir"], "vocals.wav")
+        src_map = (_source_text_by_span(os.path.join(cfg["work_dir"], "source.srt"))
+                   if needs_text else None)
+
+        # 参考音色模式：cue = 逐句原声参考；speaker = 全部台词使用基准参考
+        voice_names = ["voice_base"] * len(cues)
+        if ref_mode == "cue":
+            if not os.path.isfile(vocals_path):
+                self._log("❌ 需要分离后的人声文件 vocals.wav 来裁剪逐句参考；"
+                          "请取消勾选「复用已有中间结果」重新运行以生成人声分离结果")
+                return False
+            self._log("正在从原片人声裁剪逐句参考音频...")
+            voice_names, stats = build_cue_references(
+                ffmpeg, vocals_path, cues, vdir, needs_text=needs_text,
+                source_text_by_span=src_map, log=self._log)
+            if self.stop_flag:
+                self._log("⚠ 已手动停止（裁剪逐句参考）")
+                return False
+            valid_idx = [i for i, n in enumerate(voice_names) if n != "voice_base"]
+            if not has_base:
+                if not valid_idx:
+                    self._log("所有台词都短于 1.5 秒，放宽最短参考时长后重试...")
+                    voice_names, stats = build_cue_references(
+                        ffmpeg, vocals_path, cues, vdir, needs_text=needs_text,
+                        source_text_by_span=src_map, min_ref_s=0.4, log=self._log)
+                    if self.stop_flag:
+                        self._log("⚠ 已手动停止（裁剪逐句参考）")
+                        return False
+                    valid_idx = [i for i, n in enumerate(voice_names) if n != "voice_base"]
+                if not valid_idx:
+                    self._log("❌ 未能从原片人声提取到可用参考片段（台词过短或人声分离结果为空）")
+                    return False
+                # 无基准参考：短句/缺文本句借用时间上最近的可用原句参考
+                borrowed = 0
+                for i, n in enumerate(voice_names):
+                    if n == "voice_base":
+                        nearest = min(valid_idx, key=lambda j: abs(j - i))
+                        voice_names[i] = voice_names[nearest]
+                        borrowed += 1
+                if borrowed:
+                    self._log(f"逐句原声参考: {stats['used']}/{stats['total']} 句使用原句参考，"
+                              f"{borrowed} 句借用最近句参考（未提供基准参考）")
+                else:
+                    self._log(f"逐句原声参考: {stats['used']}/{stats['total']} 句均使用原句参考")
+            else:
+                fallback_n = stats["total"] - stats["used"]
+                if fallback_n:
+                    detail = f"过短 {stats['short']}，空/无效 {stats['empty']}"
+                    if needs_text:
+                        detail += f"，缺少原句文本 {stats['missing_text']}"
+                    self._log(f"逐句原声参考: {stats['used']}/{stats['total']} 句使用原句参考，"
+                              f"{fallback_n} 句回退基准参考（{detail}）")
+                else:
+                    self._log(f"逐句原声参考: {stats['used']}/{stats['total']} 句均使用原句参考")
+        else:
+            if not has_base:
+                if not os.path.isfile(vocals_path):
+                    self._log("❌ 未提供基准参考且缺少分离后的人声文件 vocals.wav；"
+                              "请取消勾选「复用已有中间结果」重新运行以生成人声分离结果")
+                    return False
+                # 角色固定参考但未提供基准参考：自动从原片人声里挑最长的可用句作为基准参考
+                self._log("正在从原片人声自动提取基准参考音频...")
+                cue_names, stats = build_cue_references(
+                    ffmpeg, vocals_path, cues, vdir, needs_text=needs_text,
+                    source_text_by_span=src_map, log=self._log)
+                valid_idx = [i for i, n in enumerate(cue_names) if n != "voice_base"]
+                if not valid_idx:
+                    self._log("可用原句均短于 1.5 秒，放宽最短参考时长后重试...")
+                    cue_names, stats = build_cue_references(
+                        ffmpeg, vocals_path, cues, vdir, needs_text=needs_text,
+                        source_text_by_span=src_map, min_ref_s=0.4, log=self._log)
+                    valid_idx = [i for i, n in enumerate(cue_names) if n != "voice_base"]
+                if not valid_idx:
+                    self._log("❌ 未能从原片人声提取到可用基准参考片段")
+                    return False
+                best = max(valid_idx, key=lambda j: cues[j]["end_ms"] - cues[j]["start_ms"])
+                best_name = cue_names[best]
+                try:
+                    shutil.copyfile(os.path.join(vdir, best_name + ".wav"), voice_wav)
+                    txt_src = os.path.join(vdir, best_name + ".txt")
+                    if needs_text and os.path.isfile(txt_src):
+                        shutil.copyfile(txt_src, os.path.join(vdir, "voice_base.txt"))
+                except OSError as e:
+                    self._log(f"❌ 写入自动基准参考失败: {e}")
+                    return False
+                with open(voice_wav, "rb") as f:
+                    voice_digest = hashlib.md5(f.read()).hexdigest()[:12]
+                txt_for_sig = ""
+                if needs_text:
+                    try:
+                        with open(os.path.join(vdir, "voice_base.txt"), "r",
+                                  encoding="utf-8") as f:
+                            txt_for_sig = f.read()
+                    except OSError:
+                        txt_for_sig = ""
+                base_ref_sig = voice_digest + (("|" + txt_for_sig) if needs_text else "")
+                dur = max(0, cues[best]["end_ms"] - cues[best]["start_ms"]) / 1000.0
+                self._log(f"已自动从原片第 {best + 1} 句提取基准参考（约 {dur:.1f}s）；"
+                          f"角色固定参考将全部使用该音色")
+            self._log("参考音色: 角色固定参考（全部台词使用基准参考音色）")
+
+        # 每句实际参考签名（用于缓存：换参考/换文本/换模型自动失效）
+        cue_ref_sigs = []
+        for name in voice_names:
+            if name == "voice_base":
+                cue_ref_sigs.append(base_ref_sig)
+            else:
+                try:
+                    with open(os.path.join(vdir, name + ".wav"), "rb") as f:
+                        cue_ref_sigs.append(
+                            hashlib.md5(f.read()).hexdigest()[:16] + "|" + name)
+                except OSError:
+                    cue_ref_sigs.append(base_ref_sig)
+
+        tts_dir = os.path.join(cfg["work_dir"], "tts")
+        os.makedirs(tts_dir, exist_ok=True)
+        sr_out = DUB_TTS_RATE
+        n_samples = max(1, int(math.ceil(total_duration * sr_out)))
+        master = bytearray(n_samples * 2)
+        max_speed = cfg["max_speed"]
+        reuse = cfg["reuse"]
+        tts_lang = cfg.get("tts_lang", "")
+        req_lang = tts_lang if spec["id"] == "qwen3-tts" else ""
+
+        # 逐句缓存路径（后端+模型+语言+参考签名+台词）
+        cue_files = []
+        for i, cue in enumerate(cues):
+            sig_src = (f"{spec['id']}|{model_base}|{tts_lang}|{voice_names[i]}|"
+                       f"{cue_ref_sigs[i]}|{cue['text']}")
+            sig = hashlib.md5(sig_src.encode("utf-8")).hexdigest()[:8]
+            cue_files.append(os.path.join(tts_dir, f"cue_{i + 1:04d}_{sig}.wav"))
+
+        cache_dir = ""
+        if (self._is_external_model(backend_model)
+                or (cfg.get("tts_codec_model_path")
+                    and self._is_external_model(cfg["tts_codec_model_path"]))):
+            cache_dir = MODELS_DIR
+
+        # IndexTTS 的 HTTP 服务端把参考音色固定在启动时（忽略按请求切换 voice），
+        # 因此：角色固定参考 → 服务端启动时传 --voice；逐句原声参考 → 逐句 CLI 并行合成。
+        use_cli = (spec["id"] == "indextts" and ref_mode == "cue")
+        ok_count = 0
+        fail_count = 0
+        overflow_warn = 0
+        disclaimer_warned = False
+        t_tts = time.time()
+
+        if use_cli:
+            workers = 3 if tts_device == "gpu" else 2
+            env = os.environ.copy()
+            env.setdefault("CRISPASR_INDEXTTS_BEAM_SIZE", "1")
+            if tts_device == "gpu":
+                env.setdefault("CRISPASR_INDEXTTS_KV_DEVICE_COPY", "1")
+            self._log(f"IndexTTS 服务端不支持逐句切换参考音色，改用 CLI 并行合成"
+                      f"（{workers} 路，beam=1"
+                      f"{'，KV 驻显存' if tts_device == 'gpu' else ''}）")
+            pre_reused = set()
+            pending = []
+            for i, cf in enumerate(cue_files):
+                if reuse and os.path.isfile(cf) and os.path.getsize(cf) > 44:
+                    pre_reused.add(i)
+                else:
+                    pending.append(i)
+            cli_tmp = tempfile.mkdtemp(prefix="crispasr_indextts_cli_")
+            tmp_dirs.append(cli_tmp)
+            proc_lock = threading.Lock()
+            cli_failed = {}
+
+            def synth_cli_cue(idx):
+                if self.stop_flag:
+                    return idx, False, "stopped"
+                ref_path = os.path.join(vdir, voice_names[idx] + ".wav")
+                out_tmp = os.path.join(cli_tmp, f"cue_{idx + 1:05d}.wav")
+                cmd = [exe, "--backend", spec["cli"], "-m", backend_model,
+                       "--voice", ref_path, "--tts", cues[idx]["text"],
+                       "--tts-output", out_tmp, "--i-have-rights",
+                       "--no-spoken-disclaimer", "--accept-marking-responsibility"]
+                if cfg.get("tts_codec_model_path"):
+                    cmd += ["--codec-model", cfg["tts_codec_model_path"]]
+                if cache_dir:
+                    cmd += ["--cache-dir", cache_dir]
+                if tts_device == "gpu":
+                    cmd += ["--gpu-backend", "vulkan"]
+                else:
+                    cmd += ["--no-gpu"]
+                proc = subprocess.Popen(
+                    cmd, cwd=APP_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                    creationflags=subprocess.CREATE_NO_WINDOW, env=env)
+                with proc_lock:
+                    self.tts_cli_procs.append(proc)
+                try:
+                    out_log, _ = proc.communicate(timeout=900)
+                    rc = proc.returncode
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=5)
+                    except Exception:
+                        pass
+                    return idx, False, "CLI 合成超时"
+                finally:
+                    with proc_lock:
+                        try:
+                            self.tts_cli_procs.remove(proc)
+                        except ValueError:
+                            pass
+                if self.stop_flag:
+                    return idx, False, "stopped"
+                if rc != 0 or not os.path.isfile(out_tmp) or os.path.getsize(out_tmp) <= 44:
+                    tail = (out_log or "").strip().splitlines()
+                    return idx, False, (tail[-1] if tail else f"退出码 {rc}")
+                try:
+                    with open(out_tmp, "rb") as f:
+                        data = f.read()
+                    pcm_raw, sr_in = _wav_to_pcm_mono(data)
+                    pcm_trim = _trim_silence_pcm(pcm_raw, sr_in)
+                    if not pcm_trim:
+                        return idx, False, "合成结果为空（静音）"
+                    _write_wav_pcm(cue_files[idx], pcm_trim, sr_in, 1)
+                except Exception as e:
+                    return idx, False, str(e)
+                finally:
+                    try:
+                        os.remove(out_tmp)
+                    except OSError:
+                        pass
+                return idx, True, ""
+
+            if pending:
+                self._log(f"逐句参考配音: 待合成 {len(pending)}/{len(cues)} 句"
+                          f"（复用 {len(pre_reused)} 句）...")
+                completed = 0
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = [pool.submit(synth_cli_cue, i) for i in pending]
+                    for fut in concurrent.futures.as_completed(futs):
+                        try:
+                            idx, ok, err = fut.result()
+                        except concurrent.futures.CancelledError:
+                            continue
+                        completed += 1
+                        if not ok:
+                            if err != "stopped":
+                                cli_failed[idx] = err
+                                if len(cli_failed) <= 10:
+                                    self._log(f"⚠ 第 {idx + 1} 句合成失败，跳过: {err} | "
+                                              f"文本: {cues[idx]['text'][:40]}")
+                        done = len(pre_reused) + completed
+                        pct = 58 + int(done / len(cues) * 34)
+                        self._update_progress(pct, f"逐句配音合成 {done}/{len(cues)}")
+                        if completed <= 3 or completed % 10 == 0 or done == len(cues):
+                            self._log(f"逐句配音合成 {done}/{len(cues)}（{workers} 路并行）")
+                        if self.stop_flag:
+                            for p in list(self.tts_cli_procs):
+                                if p.poll() is None:
+                                    try:
+                                        p.terminate()
+                                    except Exception:
+                                        pass
+                            for f2 in futs:
+                                f2.cancel()
+                if self.stop_flag:
+                    self._log("⚠ 已手动停止（配音合成）")
+                    return False
+            fail_count = len(cli_failed)
+        else:
+            port = find_free_port()
+            env_extra = None
+            voice_arg = ""
+            if spec["id"] == "indextts":
+                env_extra = {}
+                if "CRISPASR_INDEXTTS_BEAM_SIZE" not in os.environ:
+                    env_extra["CRISPASR_INDEXTTS_BEAM_SIZE"] = "1"
+                if (tts_device == "gpu"
+                        and "CRISPASR_INDEXTTS_KV_DEVICE_COPY" not in os.environ):
+                    env_extra["CRISPASR_INDEXTTS_KV_DEVICE_COPY"] = "1"
+                # IndexTTS 适配器只读取启动时固定的参考音频
+                voice_arg = voice_wav
+                self._log("IndexTTS 服务端固定使用基准参考音色：beam=1"
+                          f"{'，KV 驻显存（GPU）' if tts_device == 'gpu' else ''}")
+            try:
+                self.tts_server_proc = start_crispasr_tts_server(
+                    exe, backend_model, vdir, port,
+                    backend=cfg.get("tts_cli", spec["cli"]),
+                    device=tts_device,
+                    codec_model=cfg.get("tts_codec_model_path", ""),
+                    cache_dir=cache_dir, voice_path=voice_arg,
+                    env_extra=env_extra, on_log=self._log)
+                self.tts_server_port = port
+            except Exception as e:
+                self._log(f"❌ 启动 crispasr 配音服务失败: {e}")
+                return False
+            base_url = f"http://127.0.0.1:{port}/v1"
+
+        # 按时间轴组装（每个 cue 读取/获取缓存音频）
+        for i, cue in enumerate(cues):
+            if self.stop_flag:
+                self._log("⚠ 已手动停止（配音合成）")
+                return False
+            text = cue["text"]
+            voice_name = voice_names[i]
+            cue_file = cue_files[i]
+            reused = False
+            if use_cli:
+                if i in pre_reused:
+                    reused = True
+                if not os.path.isfile(cue_file) or os.path.getsize(cue_file) <= 44:
+                    continue  # 合成失败已在并行阶段计入 fail_count
+            elif reuse and os.path.isfile(cue_file) and os.path.getsize(cue_file) > 44:
+                reused = True
+            else:
+                try:
+                    data, hdrs = tts_request(base_url, text, voice_name, req_lang,
+                                             timeout=600.0)
+                    if (hdrs.get("x-crispasr-spoken-disclaimer") == "applied"
+                            and not disclaimer_warned):
+                        disclaimer_warned = True
+                        self._log("⚠ 服务端仍附加了语音 AI 声明（marking_attestation 未被接受）；"
+                                  "若句首出现英文声明句请检查 crispasr 版本")
+                    pcm_raw, sr_in = _wav_to_pcm_mono(data)
+                    pcm_trim = _trim_silence_pcm(pcm_raw, sr_in)
+                    if not pcm_trim:
+                        raise ValueError("合成结果为空（静音）")
+                    _write_wav_pcm(cue_file, pcm_trim, sr_in, 1)
+                except Exception as e:
+                    fail_count += 1
+                    self._log(f"⚠ 第 {i + 1} 句合成失败，跳过: {e} | 文本: {text[:40]}")
+                    self._update_progress(58 + int((i + 1) / len(cues) * 34),
+                                          f"配音合成 {i + 1}/{len(cues)}（失败）")
+                    continue
+            try:
+                with open(cue_file, "rb") as f:
+                    pcm, sr_in = _wav_to_pcm_mono(f.read())
+            except Exception as e:
+                if not use_cli:
+                    fail_count += 1
+                self._log(f"⚠ 第 {i + 1} 句缓存音频损坏，跳过: {e}")
+                continue
+            if not pcm:
+                if not use_cli:
+                    fail_count += 1
+                continue
+
+            start_s = cue["start_ms"] / 1000.0
+            end_s = cue["end_ms"] / 1000.0
+            if i + 1 < len(cues):
+                next_start = cues[i + 1]["start_ms"] / 1000.0
+                limit_s = next_start - DUB_CUE_GAP_S if next_start > start_s else start_s + 0.35
+            else:
+                limit_s = min(total_duration, max(end_s + 2.0, start_s + 0.35))
+            window = max(0.25, limit_s - start_s)
+            natural_dur = len(pcm) / 2.0 / sr_in
+            speed = 1.0
+            overflow = 0.0
+            if natural_dur > window:
+                need = natural_dur / window
+                if need > max_speed:
+                    speed = max_speed
+                    overflow = natural_dur / speed - window
+                else:
+                    speed = need
+
+            pcm_out = pcm
+            if sr_in != sr_out or speed > 1.02:
+                fit_path = cue_file + ".fit.wav"
+                filters = []
+                if speed > 1.02:
+                    filters.append(f"atempo={min(2.0, speed):.4f}")
+                if sr_in != sr_out:
+                    filters.append(f"aresample={sr_out}")
+                cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                       "-i", cue_file, "-filter:a", ",".join(filters),
+                       "-ac", "1", "-c:a", "pcm_s16le", fit_path]
+                fproc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT,
+                                       creationflags=subprocess.CREATE_NO_WINDOW)
+                if fproc.returncode == 0 and os.path.isfile(fit_path):
+                    try:
+                        with open(fit_path, "rb") as f:
+                            fit_pcm, fit_sr = _wav_to_pcm_mono(f.read())
+                        if fit_sr == sr_out and fit_pcm:
+                            pcm_out = fit_pcm
+                    except Exception:
+                        pass
+                else:
+                    err = (fproc.stdout or b"").decode("utf-8", "replace")[-300:]
+                    self._log(f"⚠ 第 {i + 1} 句变速失败（按原速放置）: {err}")
+                try:
+                    os.remove(fit_path)
+                except OSError:
+                    pass
+
+            if overflow > 0.05:
+                overflow_warn += 1
+                if overflow_warn <= 10:
+                    self._log(f"⚠ 第 {i + 1} 句过长：已按最大倍率 {max_speed:.2f}x 加速，"
+                              f"仍超出时间窗 {overflow:.2f}s（可能与下一句重叠）")
+            pcm_out = _scale_pcm_int16(_fade_pcm_edges(pcm_out, sr_out), cfg["voice_gain"])
+            _mix_pcm_into(master, int(round(start_s * sr_out)) * 2, pcm_out)
+            ok_count += 1
+            if i < 12 or (i + 1) % 25 == 0 or i + 1 == len(cues):
+                ref_tag = "逐句参考" if voice_name != "voice_base" else "基准参考"
+                self._log(f"配音 [{i + 1}/{len(cues)}] {'复用' if reused else '合成'} "
+                          f"{natural_dur:.2f}s → {len(pcm_out) / 2.0 / sr_out:.2f}s "
+                          f"(窗口 {window:.2f}s"
+                          f"{'，' + format(speed, '.2f') + 'x' if speed > 1.02 else ''}"
+                          f"，{ref_tag})")
+            if not use_cli:
+                self._update_progress(58 + int((i + 1) / len(cues) * 34),
+                                      f"配音合成 {i + 1}/{len(cues)}")
+
+        # 先停掉 TTS 服务，释放内存后再写盘/混音
+        if self.tts_server_proc is not None:
+            stop_translate_server(self.tts_server_proc, self._log, label="crispasr 配音服务")
+            self.tts_server_proc = None
+            self.tts_server_port = 0
+        elapsed = time.time() - t_tts
+        self._log(f"配音统计: 成功 {ok_count} 句，失败 {fail_count} 句，过长 {overflow_warn} 句，"
+                  f"耗时 {elapsed:.1f}s ({elapsed / 60:.1f}min)")
+        if fail_count:
+            self._log(f"⚠ 共 {fail_count} 句合成失败被跳过（重跑并勾选「复用已有中间结果」可补齐缺失句）")
+        if ok_count == 0:
+            self._log("❌ 没有任何台词成功合成")
+            return False
+        try:
+            _write_wav_pcm(dubbed_wav, master, sr_out, 1)
+        except Exception as e:
+            self._log(f"❌ 写入配音轨失败: {e}")
+            return False
+        self._log(f"配音轨已保存: {dubbed_wav}（{len(master) / 2 / sr_out:.1f}s @ {sr_out}Hz）")
+        self._clear_progress_busy(92, "配音合成完成")
+        return True
+
+    def _dub_mix(self, cfg, ffmpeg, acc_path, dubbed_wav, out_m4a) -> bool:
+        """阶段 6a：克隆配音 + 分离伴奏混音为 44.1kHz 立体声 AAC（m4a）"""
+        cmd = build_dub_mix_cmd(ffmpeg, acc_path, dubbed_wav, out_m4a,
+                                cfg["bg_gain"], cfg["duck"])
+        self._log("命令: " + subprocess.list2cmdline(cmd))
+        self._set_progress_busy("混音中…")
+        self.process = subprocess.Popen(
+            cmd, cwd=APP_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            bufsize=1, creationflags=subprocess.CREATE_NO_WINDOW)
+        for line in self.process.stdout:
+            if self.stop_flag:
+                break
+            line = line.rstrip("\n")
+            if line.strip():
+                self._log("  " + line)
+        self.process.wait()
+        rc = self.process.returncode
+        self.process = None
+        if self.stop_flag:
+            self._log("⚠ 已手动停止（混音）")
+            return False
+        if rc != 0 or not os.path.isfile(out_m4a) or os.path.getsize(out_m4a) < 1024:
+            self._log(f"❌ 混音失败（退出码 {rc}）")
+            return False
+        self._clear_progress_busy(95, "混音完成")
+        self._log(f"混音音轨已生成: {out_m4a}")
+        return True
+
+    def _dub_mux(self, cfg, ffmpeg, mix_m4a) -> bool:
+        """阶段 6b：封装视频。视频流 copy；配音音轨为默认音轨，原视频音轨全部保留"""
+        out = cfg["out_path"]
+
+        orig_audio_n = count_audio_streams(ffmpeg, cfg["video"])
+
+        def run_mux(reencode_original: bool) -> bool:
+            cmd = build_dub_mux_cmd(
+                ffmpeg, cfg["video"], mix_m4a, out,
+                target_lang=cfg.get("target_lang", ""),
+                target_lang_code=cfg.get("tts_lang", ""),
+                reencode_original=reencode_original,
+                original_audio_count=orig_audio_n)
+            self._log("命令: " + subprocess.list2cmdline(cmd))
+            self._set_progress_busy("封装视频中… 00:00")
+            self.process = subprocess.Popen(
+                cmd, cwd=APP_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                bufsize=1, creationflags=subprocess.CREATE_NO_WINDOW)
+            t0 = time.time()
+            busy_stop = threading.Event()
+
+            def ticker():
+                while not busy_stop.wait(1.0):
+                    el = int(time.time() - t0)
+                    txt = f"封装视频中… {el // 60:02d}:{el % 60:02d}"
+
+                    def _upd(t=txt):
+                        if not busy_stop.is_set():
+                            self.progress_var.set(t)
+                    self.ui_queue.put(_upd)
+
+            threading.Thread(target=ticker, daemon=True).start()
+            err_lines = []
+            for line in self.process.stdout:
+                if self.stop_flag:
+                    break
+                line = line.rstrip("\n")
+                if line.strip():
+                    err_lines.append(line)
+                    self._log("  " + line)
+            self.process.wait()
+            rc = self.process.returncode
+            self.process = None
+            busy_stop.set()
+            if self.stop_flag:
+                self._log("⚠ 已手动停止（封装视频）")
+                return False
+            if rc == 0 and os.path.isfile(out) and os.path.getsize(out) > 1024:
+                return True
+            if err_lines:
+                self._log(f"  ⚠ 封装失败详情: {err_lines[-1]}")
+            return False
+
+        if run_mux(False):
+            self._clear_progress_busy(100, "全部完成")
+            self._log(f"视频已封装（双音轨：配音 + 原声）: {out}")
+            return True
+        self._log("⚠ 原音轨直接 copy 封装失败，重试：配音音轨保留，原音轨转 AAC 256k")
+        if run_mux(True):
+            self._clear_progress_busy(100, "全部完成")
+            self._log(f"视频已封装（双音轨：配音 + 原声[AAC]）: {out}")
+            return True
+        self._log("❌ 封装视频失败（如原视频编码不适合 MP4，可把输出文件改为 .mkv 重试）")
+        return False
+
+    # ---------------- 电影配音：自动识别参考文本 ----------------
+    def _on_dub_ref_asr(self):
+        if self.running:
+            return
+        exe = self._exe_path()
+        if not os.path.isfile(exe):
+            messagebox.showerror("错误", f"未找到 crispasr.exe：\n{exe}")
+            return
+        if not self._require_ffmpeg("预处理参考音频"):
+            return
+        voice = self.dub_voice_path.get().strip()
+        if not voice or not os.path.isfile(voice):
+            messagebox.showwarning("提示", "请先选择存在的参考音频文件")
+            return
+        model = self.model_var.get().strip()
+        if not model or not self._check_model_file(model, "ASR 模型"):
+            return
+        self.running = True
+        self.stop_flag = False
+        self.run_btn.config(state="disabled")
+        self.cancel_btn.config(state="normal")
+        self.progress.stop()
+        self.progress["mode"] = "determinate"
+        self.progress["value"] = 0
+        self.progress_pct.set("0%")
+        self.progress_var.set("识别参考文本...")
+        threading.Thread(target=self._do_dub_ref_asr,
+                         args=(voice, model), daemon=True).start()
+
+    def _do_dub_ref_asr(self, voice, model):
+        try:
+            self._log("═══ 自动识别参考文本 ═══")
+            wav = self._preprocess_audio(voice, sr=16000)
+            if not wav:
+                self._log("❌ 参考音频预处理失败")
+                return
+            cmd = [self._exe_path()]
+            backend = infer_backend(model)
+            if backend != "whisper":
+                cmd += ["--backend", backend]
+            model_path = self._model_path(model) or os.path.join(MODELS_DIR, model)
+            cmd += ["-m", model_path]
+            if self._is_external_model(model_path):
+                cmd += ["--cache-dir", MODELS_DIR]
+            cmd += ["-f", wav, "-l", self._lang_code(),
+                    "-t", str(self.threads_var.get() or "4")]
+            if self.asr_no_fallback.get():
+                cmd += ["-nf"]
+            if self.asr_suppress_nst.get():
+                cmd += ["-sns"]
+            dev = self.device_var.get()
+            if dev.startswith("GPU"):
+                cmd += ["--gpu-backend", "vulkan"]
+            elif dev.startswith("CPU"):
+                cmd += ["-ng"]
+            tmp_base = os.path.join(tempfile.gettempdir(),
+                                    f"crispasr_ref_{os.getpid()}")
+            cmd += ["-otxt", "-of", tmp_base]
+            self._log("命令: " + subprocess.list2cmdline(cmd))
+            self.process = subprocess.Popen(
+                cmd, cwd=APP_DIR,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                bufsize=1, creationflags=subprocess.CREATE_NO_WINDOW)
+            for line in self.process.stdout:
+                if self.stop_flag:
+                    break
+                if line.strip():
+                    self._log(line.rstrip("\n"))
+            self.process.wait()
+            self.process = None
+            if self.stop_flag:
+                self._log("⚠ 已手动停止")
+                return
+            txt_path = tmp_base + ".txt"
+            if not os.path.isfile(txt_path):
+                self._log("❌ 未生成参考文本")
+                return
+            with open(txt_path, "r", encoding="utf-8", errors="replace") as f:
+                text = " ".join(ln.strip() for ln in f.read().splitlines() if ln.strip())
+            try:
+                os.remove(txt_path)
+            except OSError:
+                pass
+            if not text:
+                self._log("⚠ 识别结果为空，请手动填写参考文本")
+                return
+            self._log(f"参考文本识别结果: {text}")
+
+            def _apply(t=text):
+                self.dub_ref_text_var.set(t)
+                self._log("已填入「参考文本」，可继续编辑")
+            self.ui_queue.put(_apply)
+        except Exception as e:
+            self._log(f"❌ 识别参考文本出错: {e}")
+            import traceback
+            self._log(traceback.format_exc())
+        finally:
+            self._cleanup_tmp()
+            self.running = False
+            self.stop_flag = False
+            self.ui_queue.put(self._on_finish_ui)
+
     def _do_process(self, files, model):
         total_files = len(files)
         t_start = time.time()
@@ -3925,10 +6451,14 @@ class CrispASRGui:
         self._log(f"翻译字幕已保存: {zh_path}")
 
     def _run_crispasr(self, target: str, srt_path: str, model: str,
-                      file_idx: int = 0, total_files: int = 1, span: float = 1.0) -> bool:
+                      file_idx: int = 0, total_files: int = 1, span: float = 1.0,
+                      progress_cb=None) -> bool:
         """运行 crispasr 生成 srt，返回是否成功。
         span 为该文件进度中识别阶段的占比（开启翻译时 0.5，否则 1.0）；
-        -pp 会在识别过程中输出「progress =  N%」，据此把识别进度映射到进度条。"""
+        -pp 会在识别过程中输出「progress =  N%」则据此映射进度条，
+        不输出进度的后端（haas / parakeet）则显示不确定动画 + 已用时。
+        progress_cb(pct_or_None, text)：提供时由调用方接管进度显示（电影配音流水线），
+        pct_or_None 为本次识别阶段 0~100 的百分比，None 表示暂无进度。"""
         cmd = [self._exe_path()]
         # 后端由模型文件名自动推断（GUI 不再提供手动选择）
         if infer_backend(model) != "whisper":
@@ -4024,8 +6554,9 @@ class CrispASRGui:
             cmd += ["-ng"]
 
         self._log("命令: " + subprocess.list2cmdline(cmd))
-        self._update_progress(int(file_idx / total_files * 100),
-                              f"转写 {file_idx + 1}/{total_files}: 0%")
+        if progress_cb is None:
+            self._update_progress(int(file_idx / total_files * 100),
+                                  f"转写 {file_idx + 1}/{total_files}: 0%")
 
         self.process = subprocess.Popen(
             cmd, cwd=APP_DIR,
@@ -4036,9 +6567,14 @@ class CrispASRGui:
         # 识别进度：crispasr -pp 每完成一个切片（约 30s 音频）输出一行
         #   crispasr: progress =  50% (1/2 slices)
         # whisper 后端还会输出 whisper_print_progress_callback: progress =  10%
-        # 把识别百分比映射到本文件的识别阶段区间 [0, span]，并保持单调不回退
+        # 但 haas / parakeet 等整段识别后端（route=haas-longform）全程不输出任何
+        # progress 行。因此进程启动后先显示不确定动画 + 已用时，避免进度条停在 0%
+        # 像卡死；一旦解析到百分比进度就切回确定进度（映射到本文件识别阶段区间
+        # [0, span] 并保持单调不回退），否则动画持续到识别结束。
         progress_re = re.compile(r"progress\s*=\s*(\d+)\s*%")
         last_asr_pct = -1
+        busy_stop = threading.Event()
+        t_asr0 = time.time()
 
         def report_asr_progress(pct: int):
             nonlocal last_asr_pct
@@ -4046,9 +6582,29 @@ class CrispASRGui:
             if pct <= last_asr_pct:
                 return
             last_asr_pct = pct
+            if progress_cb is not None:
+                progress_cb(pct, f"转写 {file_idx + 1}/{total_files}: {pct}%")
+                return
             overall = int((file_idx + (pct / 100.0) * span) / total_files * 100)
-            self._update_progress(overall,
-                                  f"转写 {file_idx + 1}/{total_files}: {pct}%")
+            self._clear_progress_busy(overall,
+                                      f"转写 {file_idx + 1}/{total_files}: {pct}%")
+
+        if progress_cb is None:
+            self._set_progress_busy(f"转写 {file_idx + 1}/{total_files}: 进行中…")
+        else:
+            progress_cb(None, f"转写 {file_idx + 1}/{total_files}: 进行中…")
+
+        def _busy_ticker():
+            # 每秒刷新「进行中」后的已用时（进度条动画由 ttk 在主线程自行驱动）
+            while not busy_stop.wait(1.0):
+                el = int(time.time() - t_asr0)
+                txt = (f"转写 {file_idx + 1}/{total_files}: 进行中… "
+                       f"{el // 60:02d}:{el % 60:02d}")
+                def _upd(t=txt):
+                    if not busy_stop.is_set():
+                        self.progress_var.set(t)
+                self.ui_queue.put(_upd)
+        threading.Thread(target=_busy_ticker, daemon=True).start()
 
         for line in self.process.stdout:
             if self.stop_flag:
@@ -4058,12 +6614,22 @@ class CrispASRGui:
                 continue
             m = progress_re.search(line)
             if m:
+                busy_stop.set()
                 report_asr_progress(int(m.group(1)))
                 continue
             self._log(line)
 
         self.process.wait()
         self.process = None
+        busy_stop.set()
+        # 退出不确定动画：收到过百分比则停在最后进度；否则（整段识别后端无进度行）
+        # 恢复到确定模式的阶段起点，由调用方在识别结束后推进到阶段末尾
+        if progress_cb is None:
+            if last_asr_pct < 0:
+                self._clear_progress_busy(int(file_idx / total_files * 100),
+                                          f"转写 {file_idx + 1}/{total_files}: 结束")
+            else:
+                self._clear_progress_busy()
 
         if self.stop_flag:
             self._log("⚠ 已手动停止")
@@ -4154,7 +6720,7 @@ class CrispASRGui:
             return None
 
     def _align_audio_timeline(self, ffmpeg: str, in_path: str, wav_path: str,
-                              sr: int) -> str | None:
+                              sr: int, channels: int = 1) -> str | None:
         """校验提取出的 WAV 时长是否与容器时间戳一致，不一致则用 asetrate 变速重提。
 
         部分视频的 AAC 音轨 stts 表与每帧实际解码出的样本数不匹配（典型如
@@ -4187,7 +6753,7 @@ class CrispASRGui:
         try:
             cmd = [ffmpeg, "-y", "-i", in_path, "-vn",
                    "-af", f"asetrate={target_sr:.4f},aresample={sr}",
-                   "-ac", "1", "-ar", str(sr), "-c:a", "pcm_s16le", tmp]
+                   "-ac", str(channels), "-ar", str(sr), "-c:a", "pcm_s16le", tmp]
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   creationflags=subprocess.CREATE_NO_WINDOW)
             if proc.returncode != 0 or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
@@ -4317,6 +6883,19 @@ class CrispASRGui:
         self.stop_flag = True
         if self.process and self.process.poll() is None:
             self.process.terminate()
+        if self.sep_process is not None and self.sep_process.poll() is None:
+            try:
+                self.sep_process.terminate()
+            except Exception:
+                pass
+        if self.tts_server_proc is not None and self.tts_server_proc.poll() is None:
+            self.tts_server_proc.terminate()
+        for p in list(self.tts_cli_procs):
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
         if self.live_capture_proc is not None and self.live_capture_proc.poll() is None:
             self.live_capture_proc.terminate()
         if self.running and self.notebook.index("current") == self.TAB_LIVE:
@@ -4344,6 +6923,9 @@ class CrispASRGui:
             self._on_cancel()
         self._save_config()
         self._stop_translate_server()
+        if self.tts_server_proc is not None:
+            stop_translate_server(self.tts_server_proc, None, label="crispasr 配音服务")
+            self.tts_server_proc = None
         if self.live_capture_proc is not None:
             if self.live_capture_proc.poll() is None:
                 try:
@@ -4361,12 +6943,13 @@ class CrispASRGui:
 # 模型管理对话框
 # ---------------------------------------------------------------------------
 class ModelManagerDialog(tk.Toplevel):
-    """模型管理：在线下载 ASR / TTS / VAD / 分词器 / 对齐器 / 翻译模型到 models 目录，
+    """模型管理：在线下载 ASR / TTS / 分离 / VAD / 分词器 / 对齐器 / 翻译模型到 models 目录，
     或导入外部模型文件（只登记路径，不复制）。下载支持断点续传与取消。"""
 
     CATEGORIES = [("全部", ""), ("ASR 模型", "asr"), ("TTS 模型", "tts"),
-                  ("VAD 模型", "vad"), ("分词器", "tokenizer"),
-                  ("对齐器", "aligner"), ("翻译模型", "translate")]
+                  ("分离模型", "separate"), ("VAD 模型", "vad"),
+                  ("分词器", "tokenizer"), ("对齐器", "aligner"),
+                  ("翻译模型", "translate")]
 
     def __init__(self, app):
         super().__init__(app.root)
